@@ -93,14 +93,49 @@ impl Cluster {
         Ok(found)
     }
 
+    /// Cilium's namespaced network policies, in every namespace.
+    pub fn network_policies(&self) -> Api<DynamicObject> {
+        self.cilium("CiliumNetworkPolicy", "ciliumnetworkpolicies")
+    }
+
+    /// Cilium's cluster-scoped network policies.
+    pub fn clusterwide_network_policies(&self) -> Api<DynamicObject> {
+        self.cilium(
+            "CiliumClusterwideNetworkPolicy",
+            "ciliumclusterwidenetworkpolicies",
+        )
+    }
+
+    /// What `find` sees in Cilium's network policies, namespaced and clusterwide.
+    pub async fn find_in_network_policies<T>(
+        &self,
+        find: impl Fn(&DynamicObject) -> Vec<T>,
+    ) -> kube::Result<Vec<T>> {
+        let params = ListParams::default();
+        let mut found = find_in(&self.network_policies(), params.clone(), &find).await?;
+        found.extend(find_in(&self.clusterwide_network_policies(), params, &find).await?);
+        Ok(found)
+    }
+
     /// Every pod of the cluster.
     pub fn pods(&self) -> Api<Pod> {
         Api::all(self.kube.clone())
     }
 
     fn reports(&self, kind: &str, plural: &str) -> Api<DynamicObject> {
-        let gvk = GroupVersionKind::gvk("wgpolicyk8s.io", "v1alpha2", kind);
-        let resource = ApiResource::from_gvk_with_plural(&gvk, plural);
+        self.all(
+            &GroupVersionKind::gvk("wgpolicyk8s.io", "v1alpha2", kind),
+            plural,
+        )
+    }
+
+    fn cilium(&self, kind: &str, plural: &str) -> Api<DynamicObject> {
+        self.all(&GroupVersionKind::gvk("cilium.io", "v2", kind), plural)
+    }
+
+    /// A custom resource across every namespace, or a cluster-scoped one.
+    fn all(&self, gvk: &GroupVersionKind, plural: &str) -> Api<DynamicObject> {
+        let resource = ApiResource::from_gvk_with_plural(gvk, plural);
         Api::all_with(self.kube.clone(), &resource)
     }
 

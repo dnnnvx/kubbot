@@ -4,7 +4,7 @@ use k8s_openapi::api::core::v1::{ContainerStatus, Pod};
 use kube::api::{DynamicObject, ListParams};
 
 use crate::cluster::{self, Cluster, UNFINISHED_PODS};
-use crate::commands::kyverno;
+use crate::commands::{cilium, kyverno};
 use crate::config::Feature;
 use crate::markdown::{MAX_LIST_BYTES, bullets};
 
@@ -20,6 +20,9 @@ pub async fn current(cluster: &Cluster) -> anyhow::Result<Vec<Problem>> {
     let mut found = Vec::new();
     if cluster.enabled(Feature::Kyverno) {
         found.extend(cluster.find_in_policy_reports(policy_failures).await?);
+    }
+    if cluster.enabled(Feature::Cilium) {
+        found.extend(cluster.find_in_network_policies(invalid_policies).await?);
     }
     if cluster.enabled(Feature::Pods) {
         let pods = ListParams::default().fields(UNFINISHED_PODS);
@@ -47,6 +50,17 @@ pub fn policy_failures(report: &DynamicObject) -> Vec<Problem> {
         .map(|failure| Problem {
             key: format!("{}/{}", failure.policy, failure.rule),
             line: format!("🛡️ **Kyverno:** {}", failure.line()),
+        })
+        .collect()
+}
+
+/// A network policy Cilium rejected, so it enforces nothing.
+pub fn invalid_policies(policy: &DynamicObject) -> Vec<Problem> {
+    cilium::invalid(policy)
+        .iter()
+        .map(|invalid| Problem {
+            key: "Valid".to_owned(),
+            line: format!("🧱 **Cilium:** {}", invalid.line()),
         })
         .collect()
 }
@@ -154,5 +168,23 @@ mod tests {
         );
         let healthy = serde_json::json!({ "terminated": { "exitCode": 0, "reason": "Completed" } });
         assert!(lines(&pod(healthy, waiting("ContainerCreating"))).is_empty());
+    }
+
+    #[test]
+    fn finds_invalid_policies() {
+        use crate::commands::cilium::test_policy;
+
+        let rejected = test_policy(None, Some(("False", "no rules")));
+        let problems = invalid_policies(&rejected);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(
+            problems[0].line,
+            "🧱 **Cilium:** clusterwide policy `default-deny` isn't enforced: no rules"
+        );
+        let valid = test_policy(
+            Some("kubbot"),
+            Some(("True", "Policy validation succeeded")),
+        );
+        assert!(invalid_policies(&valid).is_empty());
     }
 }

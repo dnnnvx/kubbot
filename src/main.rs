@@ -68,6 +68,20 @@ async fn main() -> anyhow::Result<()> {
             tokio::spawn(watch);
         }
     }
+    if cluster.enabled(Feature::Cilium) {
+        let policies = [
+            cluster.network_policies(),
+            cluster.clusterwide_network_policies(),
+        ];
+        for api in policies {
+            let watch = alerter.clone().watch_problems(
+                api,
+                watcher::Config::default(),
+                problems::invalid_policies,
+            );
+            tokio::spawn(watch);
+        }
+    }
     if cluster.enabled(Feature::Pods) {
         let reasons = cluster.pod_stuck_reasons.clone();
         let unfinished = watcher::Config::default().fields(cluster::UNFINISHED_PODS);

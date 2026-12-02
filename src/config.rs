@@ -37,7 +37,7 @@ pub struct Config {
     pub tofu_poll: Duration,
     /// A CI run tracked this long is forgotten, in case its end was never seen.
     pub tekton_forget_after: Duration,
-    /// A Kyverno failure or stuck pod that flaps is posted at most once per this.
+    /// A Kyverno failure, stuck pod or invalid network policy that flaps is posted at most once per this.
     pub alert_repost_after: Duration,
     /// Waiting reasons that make a container stuck. An OOM kill always counts.
     pub pod_stuck_reasons: Vec<String>,
@@ -56,6 +56,8 @@ pub enum Feature {
     Kyverno,
     /// Stuck pod posts and their part of `!problems`.
     Pods,
+    /// `!cilium`, invalid network policy posts and their part of `!problems`.
+    Cilium,
 }
 
 impl Feature {
@@ -65,8 +67,9 @@ impl Feature {
             "tofu" => Ok(Self::Tofu),
             "kyverno" => Ok(Self::Kyverno),
             "pods" => Ok(Self::Pods),
+            "cilium" => Ok(Self::Cilium),
             _ => anyhow::bail!(
-                "DISABLED_FEATURES: unknown `{name}`, use tekton, tofu, kyverno, pods"
+                "DISABLED_FEATURES: unknown `{name}`, use tekton, tofu, kyverno, pods, cilium"
             ),
         }
     }
@@ -162,6 +165,7 @@ mod tests {
     #[test]
     fn parses_features() {
         assert_eq!(Feature::parse("Kyverno").unwrap(), Feature::Kyverno);
+        assert_eq!(Feature::parse("cilium").unwrap(), Feature::Cilium);
         assert!(Feature::parse("flux").is_err());
     }
 }

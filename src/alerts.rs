@@ -1,4 +1,5 @@
-//! Posts CI runs, pending tofu plans, Kyverno policy failures and stuck pods to the ops room.
+//! Posts CI runs, pending tofu plans, Kyverno policy failures, invalid Cilium network policies
+//! and stuck pods to the ops room.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};

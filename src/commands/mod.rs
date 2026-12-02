@@ -4,6 +4,7 @@
 //! `!help` is generated from the registry.
 
 mod ci;
+pub mod cilium;
 mod help;
 pub mod kyverno;
 mod ping;
@@ -26,6 +27,7 @@ pub const ALL: &[Command] = &[
     ci::COMMAND,
     tofu::COMMAND,
     kyverno::COMMAND,
+    cilium::COMMAND,
     problems::COMMAND,
 ];
 
