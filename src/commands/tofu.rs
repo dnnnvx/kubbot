@@ -4,7 +4,7 @@ use k8s_openapi::api::core::v1::ConfigMap;
 use kube::Api;
 use kube::api::{DynamicObject, GroupVersionKind};
 
-use super::{Command, Ctx, Reply};
+use super::{Command, Ctx, Reply, Run};
 use crate::cluster::{Cluster, condition};
 use crate::config::Feature;
 use crate::markdown::{code_block, head};
@@ -15,7 +15,7 @@ pub const COMMAND: Command = Command {
     summary: "pending tofu plan, and the command to apply it",
     ops_only: true,
     feature: Some(Feature::Tofu),
-    run: |ctx| Box::pin(run(ctx)),
+    run: Run::Text(|ctx| Box::pin(run(ctx))),
 };
 
 /// An event caps at 65 KB and holds the text twice, plain and as escaped HTML.

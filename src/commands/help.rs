@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use super::{ALL, Command, Ctx, Reply};
+use super::{ALL, Command, Ctx, Reply, Run};
 
 pub const COMMAND: Command = Command {
     name: "help",
@@ -8,7 +8,7 @@ pub const COMMAND: Command = Command {
     summary: "this message",
     ops_only: false,
     feature: None,
-    run: |ctx| Box::pin(run(ctx)),
+    run: Run::Text(|ctx| Box::pin(run(ctx))),
 };
 
 async fn run(ctx: Ctx) -> Reply {

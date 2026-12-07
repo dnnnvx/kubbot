@@ -3,8 +3,10 @@
 //! Adding a command: create a module exposing a `COMMAND`, then list it in [`ALL`].
 //! `!help` is generated from the registry.
 
+mod ask;
 mod ci;
 pub mod cilium;
+pub mod debug;
 mod help;
 pub mod kyverno;
 mod ping;
@@ -14,11 +16,14 @@ pub mod tofu;
 use std::future::Future;
 use std::pin::Pin;
 
+use futures_util::stream::BoxStream;
 use matrix_sdk::Room;
+use matrix_sdk::ruma::OwnedEventId;
 use tracing::warn;
 
 use crate::cluster::Cluster;
 use crate::config::Feature;
+use crate::kubsage::{Event, Kubsage};
 
 /// Every registered command, in `!help` order.
 pub const ALL: &[Command] = &[
@@ -29,6 +34,8 @@ pub const ALL: &[Command] = &[
     kyverno::COMMAND,
     cilium::COMMAND,
     problems::COMMAND,
+    ask::COMMAND,
+    debug::COMMAND,
 ];
 
 pub struct Command {
@@ -40,7 +47,15 @@ pub struct Command {
     pub ops_only: bool,
     /// The area it belongs to; gone, from `!help` too, when that's disabled.
     pub feature: Option<Feature>,
-    pub run: fn(Ctx) -> BoxFuture<Reply>,
+    pub run: Run,
+}
+
+/// How a command answers.
+pub enum Run {
+    /// Once, as a reply.
+    Text(fn(Ctx) -> BoxFuture<Reply>),
+    /// With kubsage's answer, growing in a thread.
+    Answer(fn(Ctx) -> BoxFuture<Answer>),
 }
 
 impl Command {
@@ -51,6 +66,16 @@ impl Command {
 
 /// Markdown sent back as a reply. An error is reported to the sender and logged.
 pub type Reply = anyhow::Result<String>;
+/// kubsage's events, posted in a thread. An error is reported like a [`Reply`]'s.
+pub type Answer = anyhow::Result<BoxStream<'static, Event>>;
+
+/// What the handler sends back for a command.
+pub enum Output {
+    /// Markdown, as a reply to the command.
+    Text(String),
+    /// kubsage's events, for `answer::post`.
+    Answer(BoxStream<'static, Event>),
+}
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// What a command gets to work with.
@@ -59,33 +84,52 @@ pub struct Ctx {
     /// Text after the command name, trimmed. Commands parse it however they need.
     pub args: String,
     pub cluster: Cluster,
+    /// `None` when `KUBSAGE_URL` isn't set.
+    pub kubsage: Option<Kubsage>,
+    /// The thread the command was sent in, if any.
+    pub thread_root: Option<OwnedEventId>,
+}
+
+/// Where a command came from and what it can use: everything in [`Ctx`] but the arguments.
+pub struct Env {
+    pub room: Room,
+    pub cluster: Cluster,
+    pub kubsage: Option<Kubsage>,
+    pub thread_root: Option<OwnedEventId>,
 }
 
 /// Runs the command in `body`. `None` when `body` isn't a command, so the bot stays quiet.
-pub async fn dispatch(body: &str, room: Room, cluster: Cluster) -> Option<String> {
+pub async fn dispatch(body: &str, env: Env) -> Option<Output> {
     let (name, args) = parse(body)?;
-    let Some(command) = find(name).filter(|command| command.enabled(&cluster)) else {
-        return Some(format!("unknown command `{name}`, try `!help`"));
+    let Some(command) = find(name).filter(|command| command.enabled(&env.cluster)) else {
+        return Some(Output::Text(format!(
+            "unknown command `{name}`, try `!help`"
+        )));
     };
     let ctx = Ctx {
-        room,
+        room: env.room,
         args: args.to_owned(),
-        cluster,
+        cluster: env.cluster,
+        kubsage: env.kubsage,
+        thread_root: env.thread_root,
     };
     match run(command, ctx).await {
-        Ok(reply) => Some(reply),
+        Ok(output) => Some(output),
         Err(err) => {
             warn!(command = command.name, "failed: {err:#}");
-            Some(format!("`!{}` failed: {err}", command.name))
+            Some(Output::Text(format!("`!{}` failed: {err}", command.name)))
         }
     }
 }
 
-async fn run(command: &Command, ctx: Ctx) -> Reply {
+async fn run(command: &Command, ctx: Ctx) -> anyhow::Result<Output> {
     if command.ops_only {
         ctx.cluster.ensure_ops_room(ctx.room.room_id())?;
     }
-    (command.run)(ctx).await
+    match command.run {
+        Run::Text(run) => run(ctx).await.map(Output::Text),
+        Run::Answer(run) => run(ctx).await.map(Output::Answer),
+    }
 }
 
 /// Splits `!name args…` into `("name", "args…")`. Anything else isn't a command.

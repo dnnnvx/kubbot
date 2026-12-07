@@ -6,13 +6,17 @@ use kube::api::{DynamicObject, ListParams};
 use crate::cluster::{self, Cluster, UNFINISHED_PODS};
 use crate::commands::{cilium, kyverno};
 use crate::config::Feature;
+use crate::kubsage;
 use crate::markdown::{MAX_LIST_BYTES, bullets};
 
 /// Something wrong with an object, as `find` sees it.
 pub struct Problem {
     /// Tells it apart from the object's other problems, e.g. the policy and rule.
     pub key: String,
+    /// For people: the alert's text.
     pub line: String,
+    /// For kubsage: the same problem as typed fields. `None` when kubsage can't diagnose it.
+    pub details: Option<kubsage::Problem>,
 }
 
 /// Every problem in the cluster right now.
@@ -50,6 +54,16 @@ pub fn policy_failures(report: &DynamicObject) -> Vec<Problem> {
         .map(|failure| Problem {
             key: format!("{}/{}", failure.policy, failure.rule),
             line: format!("🛡️ **Kyverno:** {}", failure.line()),
+            // kubsage reads the events of the report's namespace, so cluster reports can't be diagnosed.
+            details: failure
+                .namespace()
+                .map(|namespace| kubsage::Problem::PolicyReport {
+                    namespace: namespace.to_owned(),
+                    policy: failure.policy.to_owned(),
+                    rule: failure.rule.to_owned(),
+                    resource: failure.resource(),
+                    message: failure.message.to_owned(),
+                }),
         })
         .collect()
 }
@@ -61,6 +75,11 @@ pub fn invalid_policies(policy: &DynamicObject) -> Vec<Problem> {
         .map(|invalid| Problem {
             key: "Valid".to_owned(),
             line: format!("🧱 **Cilium:** {}", invalid.line()),
+            details: Some(kubsage::Problem::CiliumPolicy {
+                namespace: invalid.policy.metadata.namespace.clone(),
+                name: invalid.policy.metadata.name.clone().unwrap_or_default(),
+                message: invalid.message.to_owned(),
+            }),
         })
         .collect()
 }
@@ -90,6 +109,12 @@ pub fn stuck_containers(pod: &Pod, reasons: &[String]) -> Vec<Problem> {
                     "💥 **Pod:** `{namespace}/{name}` container `{}`: {reason}{limit}",
                     container.name
                 ),
+                details: Some(kubsage::Problem::Container {
+                    namespace: namespace.to_owned(),
+                    pod: name.to_owned(),
+                    container: container.name.clone(),
+                    reason: reason.to_owned(),
+                }),
             })
         })
         .collect()
@@ -166,8 +191,43 @@ mod tests {
                 "💥 **Pod:** `kyverno/reports-1` container `sidecar`: ImagePullBackOff",
             ]
         );
+        let stuck = stuck_containers(
+            &pod(serde_json::json!({}), waiting("ImagePullBackOff")),
+            &reasons,
+        );
+        assert_eq!(
+            stuck[0].details,
+            Some(kubsage::Problem::Container {
+                namespace: "kyverno".to_owned(),
+                pod: "reports-1".to_owned(),
+                container: "sidecar".to_owned(),
+                reason: "ImagePullBackOff".to_owned(),
+            })
+        );
         let healthy = serde_json::json!({ "terminated": { "exitCode": 0, "reason": "Completed" } });
         assert!(lines(&pod(healthy, waiting("ContainerCreating"))).is_empty());
+    }
+
+    #[test]
+    fn diagnoses_only_namespaced_policy_failures() {
+        use crate::commands::kyverno::test_report;
+
+        let results = serde_json::json!([
+            { "policy": "signed", "rule": "verify", "result": "fail", "message": "no signature" },
+        ]);
+        let mut report = test_report("a", &results);
+        assert_eq!(
+            policy_failures(&report)[0].details,
+            Some(kubsage::Problem::PolicyReport {
+                namespace: "piraeus".to_owned(),
+                policy: "signed".to_owned(),
+                rule: "verify".to_owned(),
+                resource: "ReplicaSet piraeus/linstor-54997".to_owned(),
+                message: "no signature".to_owned(),
+            })
+        );
+        report.metadata.namespace = None;
+        assert_eq!(policy_failures(&report)[0].details, None);
     }
 
     #[test]
@@ -180,6 +240,14 @@ mod tests {
         assert_eq!(
             problems[0].line,
             "🧱 **Cilium:** clusterwide policy `default-deny` isn't enforced: no rules"
+        );
+        assert_eq!(
+            problems[0].details,
+            Some(kubsage::Problem::CiliumPolicy {
+                namespace: None,
+                name: "default-deny".to_owned(),
+                message: "no rules".to_owned(),
+            })
         );
         let valid = test_policy(
             Some("kubbot"),

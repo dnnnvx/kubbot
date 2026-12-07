@@ -41,6 +41,9 @@ pub struct Config {
     pub alert_repost_after: Duration,
     /// Waiting reasons that make a container stuck. An OOM kill always counts.
     pub pod_stuck_reasons: Vec<String>,
+    /// kubsage's base URL, e.g. `http://kubsage.kubsage.svc.cluster.local:8080`. Unset: `!ask`
+    /// and `!debug` answer that kubsage isn't set up.
+    pub kubsage_url: Option<String>,
     /// Areas switched off: their commands, alerts and watches don't run.
     pub disabled: Vec<Feature>,
 }
@@ -116,6 +119,7 @@ impl Config {
                 "POD_STUCK_REASONS",
                 "CrashLoopBackOff,ImagePullBackOff,CreateContainerConfigError",
             )?,
+            kubsage_url: var("KUBSAGE_URL")?,
             disabled,
         })
     }

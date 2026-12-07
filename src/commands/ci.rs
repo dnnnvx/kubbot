@@ -1,6 +1,6 @@
 use kube::api::{DynamicObject, ListParams};
 
-use super::{Command, Ctx, Reply};
+use super::{Command, Ctx, Reply, Run};
 use crate::cluster::{RunState, run_link, run_state};
 use crate::config::Feature;
 
@@ -10,7 +10,7 @@ pub const COMMAND: Command = Command {
     summary: "running builds and recent failures",
     ops_only: true,
     feature: Some(Feature::Tekton),
-    run: |ctx| Box::pin(run(ctx)),
+    run: Run::Text(|ctx| Box::pin(run(ctx))),
 };
 
 const RECENT_FAILURES: usize = 5;

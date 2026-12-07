@@ -1,6 +1,6 @@
 use kube::api::DynamicObject;
 
-use super::{Command, Ctx, Reply};
+use super::{Command, Ctx, Reply, Run};
 use crate::config::Feature;
 use crate::markdown::{MAX_LIST_BYTES, bullets};
 
@@ -10,7 +10,7 @@ pub const COMMAND: Command = Command {
     summary: "policies failing in Kyverno's reports",
     ops_only: true,
     feature: Some(Feature::Kyverno),
-    run: |ctx| Box::pin(run(ctx)),
+    run: Run::Text(|ctx| Box::pin(run(ctx))),
 };
 
 async fn run(ctx: Ctx) -> Reply {
@@ -37,28 +37,47 @@ fn render(lines: &[String]) -> String {
 pub struct Failure<'a> {
     pub policy: &'a str,
     pub rule: &'a str,
-    message: &'a str,
+    pub message: &'a str,
     report: &'a DynamicObject,
 }
 
 impl Failure<'_> {
     pub fn line(&self) -> String {
-        let scope = &self.report.data["scope"];
-        let field = |name: &str| scope[name].as_str().unwrap_or_default();
-        let resource = match field("namespace") {
-            "" => field("name").to_owned(),
-            namespace => format!("{namespace}/{}", field("name")),
-        };
         let policy = if self.rule == self.policy {
             self.policy.to_owned()
         } else {
             format!("{}/{}", self.policy, self.rule)
         };
         format!(
-            "`{policy}` on {} `{resource}`: {}",
-            field("kind"),
+            "`{policy}` on {} `{}`: {}",
+            self.scope("kind"),
+            self.scoped_name(),
             self.message
         )
+    }
+
+    /// `None` for a ClusterPolicyReport.
+    pub fn namespace(&self) -> Option<&str> {
+        self.report.metadata.namespace.as_deref()
+    }
+
+    /// Kind and name of the resource the report is about, e.g. `ReplicaSet piraeus/linstor-54997`.
+    pub fn resource(&self) -> String {
+        format!("{} {}", self.scope("kind"), self.scoped_name())
+    }
+
+    /// `namespace/name`, or just `name` for a cluster-scoped resource.
+    fn scoped_name(&self) -> String {
+        match self.scope("namespace") {
+            "" => self.scope("name").to_owned(),
+            namespace => format!("{namespace}/{}", self.scope("name")),
+        }
+    }
+
+    fn scope(&self, field: &str) -> &str {
+        self.report.data["scope"][field]
+            .as_str()
+            .unwrap_or_default()
     }
 }
 

@@ -1,9 +1,11 @@
 mod alerts;
+mod answer;
 mod cluster;
 mod commands;
 mod config;
 mod handlers;
 mod health;
+mod kubsage;
 mod markdown;
 mod problems;
 mod session;
@@ -18,6 +20,7 @@ use tracing::{info, warn};
 use crate::cluster::Cluster;
 use crate::config::{Config, Feature};
 use crate::health::Health;
+use crate::kubsage::Kubsage;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
@@ -43,7 +46,14 @@ async fn main() -> anyhow::Result<()> {
     {
         warn!("recovery failed: {err:#}");
     }
+    let kubsage = config
+        .kubsage_url
+        .as_deref()
+        .map(Kubsage::new)
+        .transpose()
+        .context("building the kubsage client")?;
     client.add_event_handler_context(cluster.clone());
+    client.add_event_handler_context(kubsage);
     client.add_event_handler(handlers::on_invite);
     client.add_event_handler(handlers::on_message);
     if cluster.enabled(Feature::Tekton) {

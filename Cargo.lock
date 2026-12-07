@@ -1959,6 +1959,7 @@ dependencies = [
  "libsqlite3-sys",
  "matrix-sdk",
  "matrix-sdk-store-encryption",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

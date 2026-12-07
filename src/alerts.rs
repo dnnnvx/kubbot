@@ -13,17 +13,19 @@ use k8s_openapi::serde::de::DeserializeOwned;
 use kube::api::DynamicObject;
 use kube::runtime::{WatchStreamExt, watcher};
 use kube::{Api, Resource};
-use matrix_sdk::Client;
 use matrix_sdk::ruma::events::relation::Reply;
 use matrix_sdk::ruma::events::room::message::{
     Relation, ReplacementMetadata, RoomMessageEventContent,
 };
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, RoomId};
+use matrix_sdk::{Client, Room};
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
 use crate::cluster::{Cluster, RunState, run_link, run_name, run_state};
+use crate::commands::debug;
 use crate::commands::tofu::Plan;
+use crate::kubsage;
 use crate::markdown::{code_block, tail};
 use crate::problems::{self, Problem};
 
@@ -149,6 +151,16 @@ pub struct Alerter {
 }
 
 impl Alerter {
+    /// Posts the problem, carrying its typed fields for a later `!debug` when kubsage can
+    /// diagnose it.
+    async fn alert(&self, problem: Problem) {
+        let content = RoomMessageEventContent::text_markdown(problem.line);
+        match &problem.details {
+            Some(details) => post_debuggable(&self.client, &self.ops_room, &content, details).await,
+            None => post(&self.client, &self.ops_room, content).await,
+        };
+    }
+
     /// Watches forever, posting each problem `find` sees on an object once,
     /// when it shows up. `config` narrows the watch server-side, e.g. to
     /// unfinished pods.
@@ -165,9 +177,14 @@ impl Alerter {
         let mut events = pin!(events(api, config));
         while let Some(event) = events.next().await {
             problems.forget_posted_older_than(self.repost_after);
-            for line in problems.change(&event, &find) {
-                let content = RoomMessageEventContent::text_markdown(line);
-                post(&self.client, &self.ops_room, content).await;
+            for change in problems.change(&event, &find) {
+                match change {
+                    Post::Summary(text) => {
+                        let content = RoomMessageEventContent::text_markdown(text);
+                        post(&self.client, &self.ops_room, content).await;
+                    }
+                    Post::New(problem) => self.alert(problem).await,
+                }
             }
             if mem::take(&mut problems.changed) {
                 save(&self.client, &key, &problems).await;
@@ -182,21 +199,80 @@ async fn post(
     room_id: &RoomId,
     content: RoomMessageEventContent,
 ) -> Option<OwnedEventId> {
-    // The first line says what the alert is, e.g. `🔴 **CI failed:** [run](…)`.
-    let alert = content.body().lines().next().unwrap_or_default().to_owned();
-    let Some(room) = client.get_room(room_id) else {
-        warn!(room = %room_id, alert, "not in the ops room, dropping alert");
-        return None;
+    let alert = first_line(&content);
+    let room = ops_room(client, room_id, &alert)?;
+    let sent = room.send(content).await.map(|sent| sent.response.event_id);
+    log_sent(sent, room_id, &alert)
+}
+
+/// Like [`post`], with `problem` in the event for `!debug` (see `commands::debug`).
+async fn post_debuggable(
+    client: &Client,
+    room_id: &RoomId,
+    content: &RoomMessageEventContent,
+    problem: &kubsage::Problem,
+) -> Option<OwnedEventId> {
+    let alert = first_line(content);
+    let room = ops_room(client, room_id, &alert)?;
+    let json = match debug::attach(content, problem) {
+        Ok(json) => json,
+        Err(err) => {
+            error!(room = %room_id, alert, "encoding alert failed: {err:#}");
+            return None;
+        }
     };
-    match room.send(content).await {
-        Ok(sent) => {
-            let event_id = sent.response.event_id;
+    let sent = room
+        .send_raw("m.room.message", json)
+        .await
+        .map(|sent| sent.response.event_id);
+    log_sent(sent, room_id, &alert)
+}
+
+/// The first line says what the alert is, e.g. `🔴 **CI failed:** [run](…)`.
+fn first_line(content: &RoomMessageEventContent) -> String {
+    content.body().lines().next().unwrap_or_default().to_owned()
+}
+
+fn ops_room(client: &Client, room_id: &RoomId, alert: &str) -> Option<Room> {
+    let room = client.get_room(room_id);
+    if room.is_none() {
+        warn!(room = %room_id, alert, "not in the ops room, dropping alert");
+    }
+    room
+}
+
+fn log_sent(
+    sent: matrix_sdk::Result<OwnedEventId>,
+    room_id: &RoomId,
+    alert: &str,
+) -> Option<OwnedEventId> {
+    match sent {
+        Ok(event_id) => {
             info!(room = %room_id, event = %event_id, alert, "alert sent");
             Some(event_id)
         }
         Err(err) => {
             error!(room = %room_id, alert, "sending alert failed: {err:#}");
             None
+        }
+    }
+}
+
+/// A message for the ops room from [`Problems::change`].
+enum Post {
+    /// What the first listing of a first start found, in one message. Never diagnosed: a restart
+    /// would queue a diagnosis for every old problem at once.
+    Summary(String),
+    /// A problem that just showed up.
+    New(Problem),
+}
+
+#[cfg(test)]
+impl Post {
+    fn text(&self) -> &str {
+        match self {
+            Self::Summary(text) => text,
+            Self::New(problem) => &problem.line,
         }
     }
 }
@@ -313,12 +389,12 @@ impl Problems {
         }
     }
 
-    /// The lines to post: problems new on an object, once listed, not posted lately.
+    /// What to post: problems new on an object, once listed, not posted lately.
     fn change<K: Resource>(
         &mut self,
         event: &watcher::Event<K>,
         find: impl Fn(&K) -> Vec<Problem>,
-    ) -> Vec<String> {
+    ) -> Vec<Post> {
         let object = match event {
             watcher::Event::Init => {
                 self.listing.clear();
@@ -336,10 +412,10 @@ impl Problems {
                 if found.is_empty() {
                     return Vec::new();
                 }
-                return vec![problems::summary(
+                return vec![Post::Summary(problems::summary(
                     "Already broken when the bot started watching",
                     &found,
-                )];
+                ))];
             }
             watcher::Event::Delete(object) => {
                 if let Some(uid) = object.meta().uid.as_deref() {
@@ -369,7 +445,7 @@ impl Problems {
             return Vec::new();
         }
         let posted = self.posted.entry(uid).or_default();
-        let lines: Vec<String> = problems
+        let new: Vec<Post> = problems
             .into_iter()
             .filter(|problem| !before.contains(&problem.key))
             // Keeps the first post's time, so a steady flapper is reposted once per window.
@@ -380,10 +456,10 @@ impl Problems {
                 }
                 Entry::Occupied(_) => false,
             })
-            .map(|problem| problem.line)
+            .map(Post::New)
             .collect();
-        self.changed |= !lines.is_empty();
-        lines
+        self.changed |= !new.is_empty();
+        new
     }
 
     fn forget_posted_older_than(&mut self, age: Duration) {
@@ -549,7 +625,9 @@ mod tests {
         let summary = change(watcher::Event::InitDone);
         assert_eq!(summary.len(), 1);
         assert!(
-            summary[0].starts_with("**Already broken when the bot started watching:** 1\n\n- 🛡️")
+            summary[0]
+                .text()
+                .starts_with("**Already broken when the bot started watching:** 1\n\n- 🛡️")
         );
 
         // A background scan rewrites the same results: quiet. A new failure: posted.
@@ -559,7 +637,11 @@ mod tests {
             fail("labels"),
         ])));
         assert_eq!(posted.len(), 1);
-        assert!(posted[0].starts_with("🛡️ **Kyverno:** `labels` on ReplicaSet"));
+        assert!(
+            posted[0]
+                .text()
+                .starts_with("🛡️ **Kyverno:** `labels` on ReplicaSet")
+        );
 
         // Fixed then broken again: posted again. A re-list catches what failed meanwhile.
         change(watcher::Event::Apply(report(vec![])));

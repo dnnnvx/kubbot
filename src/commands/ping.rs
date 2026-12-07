@@ -1,4 +1,4 @@
-use super::{Command, Ctx, Reply};
+use super::{Command, Ctx, Reply, Run};
 
 pub const COMMAND: Command = Command {
     name: "ping",
@@ -6,7 +6,7 @@ pub const COMMAND: Command = Command {
     summary: "check the bot is alive",
     ops_only: false,
     feature: None,
-    run: |ctx| Box::pin(run(ctx)),
+    run: Run::Text(|ctx| Box::pin(run(ctx))),
 };
 
 async fn run(_: Ctx) -> Reply {

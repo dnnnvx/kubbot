@@ -1,6 +1,6 @@
 use kube::api::DynamicObject;
 
-use super::{Command, Ctx, Reply};
+use super::{Command, Ctx, Reply, Run};
 use crate::cluster::condition;
 use crate::config::Feature;
 use crate::markdown::{MAX_LIST_BYTES, bullets};
@@ -11,7 +11,7 @@ pub const COMMAND: Command = Command {
     summary: "network policies Cilium rejected, which enforce nothing",
     ops_only: true,
     feature: Some(Feature::Cilium),
-    run: |ctx| Box::pin(run(ctx)),
+    run: Run::Text(|ctx| Box::pin(run(ctx))),
 };
 
 async fn run(ctx: Ctx) -> Reply {
@@ -36,8 +36,8 @@ fn render(lines: &[String]) -> String {
 /// A network policy whose `Valid` condition is `False`. Cilium skips it entirely, so it
 /// enforces nothing, while kube-apiserver and Flux accept it without complaint.
 pub struct Invalid<'a> {
-    policy: &'a DynamicObject,
-    message: &'a str,
+    pub policy: &'a DynamicObject,
+    pub message: &'a str,
 }
 
 impl Invalid<'_> {

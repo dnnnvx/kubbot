@@ -15,7 +15,7 @@ It joins rooms it's invited to and answers `!commands` (`!help` lists them) as r
 | `HEALTH_ADDR` | no (`0.0.0.0:8080`) | where the health probes are served |
 | `DISABLED_FEATURES` | no | comma-separated features to switch off, from `tekton`, `tofu`, `kyverno`, `pods`, `cilium` (see [Cluster access](#cluster-access)) |
 | `TEKTON_DASHBOARD_URL` | unless `tekton` is disabled | e.g. `https://tekton.local.casasulgorgo.net`, for links to CI runs |
-| `OPS_ROOM` | yes | room ID, the only room where `!ci`, `!tofu`, `!kyverno`, `!cilium` and `!problems` answer and where CI runs, tofu plans, policy failures, invalid network policies and stuck pods are posted; use an encrypted, invite-only room |
+| `OPS_ROOM` | yes | room ID, the only room where `!ci`, `!tofu`, `!kyverno`, `!cilium`, `!problems`, `!ask` and `!debug` answer and where CI runs, tofu plans, policy failures, invalid network policies and stuck pods are posted; use an encrypted, invite-only room |
 | `TEKTON_NAMESPACE` | no (`tekton-ci`) | where the PipelineRuns and their pods are |
 | `CI_LOG_LINES` | no (`30`) | how many log lines of a failed CI step are posted |
 | `TOFU_NAMESPACE` | no (`flux-system`) | where the tofu-controller `Terraform` object is |
@@ -25,6 +25,7 @@ It joins rooms it's invited to and answers `!commands` (`!help` lists them) as r
 | `TEKTON_GC_HOURS` | no (`24`) | a CI run still running after this long is forgotten, in case its end was missed |
 | `ALERT_REPOST_HOURS` | no (`24`) | a Kyverno failure, stuck pod or invalid network policy that keeps coming back is posted at most once per this |
 | `POD_STUCK_REASONS` | no (`CrashLoopBackOff,ImagePullBackOff,CreateContainerConfigError`) | comma-separated container waiting reasons that get a pod posted; an OOM kill always does |
+| `KUBSAGE_URL` | no | [kubsage](https://github.com/dnnnvx/kubsage)'s base URL, e.g. `http://kubsage.kubsage.svc.cluster.local:8080`, for `!ask` and `!debug`; unset, they say kubsage isn't set up |
 | `RUST_LOG` | no | tracing filter, default `info,matrix_sdk=warn` |
 
 Any variable can instead be given as `<NAME>_FILE`, pointing at a file holding the value (for mounted secrets).
@@ -49,6 +50,15 @@ The bot talks to Kubernetes with the in-cluster service account, or the local ku
 - Containers that are OOM-killed, or waiting for one of `POD_STUCK_REASONS`, are posted the same way, in any namespace, an OOM kill with the container's memory limit. Pods that ran to completion are filtered out by the API server, so finished CI and Job pods cost nothing.
 - `!cilium` lists the CiliumNetworkPolicies and CiliumClusterwideNetworkPolicies whose `Valid` condition is `False`. Cilium skips such a policy entirely, so it enforces nothing, while kube-apiserver and Flux accept it (e.g. empty `ingress: []`/`egress: []`, which looks like default deny). Each one is posted the same way as Kyverno failures.
 - `!problems` lists everything the alerts above watch for that's wrong right now, read live from the cluster: failing Kyverno policies, invalid network policies and stuck pods.
+
+## kubsage
+
+[kubsage](https://github.com/dnnnvx/kubsage) explains problems and answers questions from the infra docs, with a small local model. It's asked on demand, never on every alert: repeats during the night would keep the model busy for nothing.
+
+- `!debug`, sent in the thread of a stuck pod, Kyverno or Cilium alert, asks kubsage what's wrong. The alert event carries the problem as typed fields in an extra content key (`net.casasulgorgo.kubsage`, end-to-end encrypted like the text), so `!debug` reads the thread's root instead of keeping state, and works after a restart. Only the bot's own events are trusted: anyone in the room could post a message with that key.
+- `!ask <question>` answers from the docs, in a thread under the question.
+- The answer is one reply in the thread, edited with a line per step (`queued`, `asking the model…`, then the answer or why there is none). Each edit carries the whole text, so a lost edit is fixed by the next one. The text is plain, with an empty mention list, so an `@room` in the model's output pings nobody.
+- When kubsage's queue is full the reply says it's busy; nothing is retried.
 
 Each feature can be switched off with `DISABLED_FEATURES`: its commands are gone (from `!help` too), its alerts don't run, and it needs no permissions. `!problems` lists only what the enabled ones watch.
 
@@ -101,6 +111,8 @@ The nix dev shell enables it; otherwise run `git config core.hooksPath .githooks
 | `src/cluster.rs` | Kubernetes access shared by commands and alerts |
 | `src/alerts.rs` | posts CI runs, pending tofu plans, Kyverno policy failures, invalid network policies and stuck pods to the ops room |
 | `src/problems.rs` | what counts as a problem (failing policies, stuck pods), shared by the alerts and `!problems` |
+| `src/kubsage.rs` | kubsage client: a request in, its NDJSON answer out as typed events |
+| `src/answer.rs` | kubsage's answer as one reply in a thread, edited per event |
 | `src/commands/` | command registry, parsing and dispatch, one module per command |
 
 ## Adding a command
@@ -108,7 +120,7 @@ The nix dev shell enables it; otherwise run `git config core.hooksPath .githooks
 Create `src/commands/<name>.rs`, modelled on `ping.rs`:
 
 ```rust
-use super::{Command, Ctx, Reply};
+use super::{Command, Ctx, Reply, Run};
 
 pub const COMMAND: Command = Command {
     name: "echo",
@@ -116,7 +128,7 @@ pub const COMMAND: Command = Command {
     summary: "repeat the text back",
     ops_only: false,
     feature: None,
-    run: |ctx| Box::pin(run(ctx)),
+    run: Run::Text(|ctx| Box::pin(run(ctx))),
 };
 
 async fn run(ctx: Ctx) -> Reply {
@@ -127,5 +139,6 @@ async fn run(ctx: Ctx) -> Reply {
 
 Then declare it with `mod <name>;` in `src/commands/mod.rs` and add it to `ALL`; `!help` picks it up automatically.
 A command that shows cluster state sets `ops_only: true`; one that belongs to a feature sets `feature: Some(Feature::…)` so `DISABLED_FEATURES` turns it off.
-The command gets the client, room, sender, raw arguments and cluster access through `Ctx`; an `Err` is logged and reported to the sender.
+The command gets the room, raw arguments, cluster access, the kubsage client and the thread it was sent in through `Ctx`; an `Err` is logged and reported to the sender.
+A command answering with kubsage uses `Run::Answer` and returns its event stream instead of text (see `ask.rs`).
 Each command runs in its own task, so slow ones don't hold up the bot.
