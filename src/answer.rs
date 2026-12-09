@@ -1,4 +1,5 @@
-//! kubsage's answer as one Matrix reply in a thread, edited with a new line per event:
+//! kubsage's answer as one Matrix message, in a thread or as a reply, edited with a new line
+//! per event:
 //!
 //! ```text
 //! queued, position 1
@@ -14,12 +15,13 @@ use futures_util::stream::BoxStream;
 use matrix_sdk::Room;
 use matrix_sdk::ruma::OwnedEventId;
 use matrix_sdk::ruma::events::Mentions;
-use matrix_sdk::ruma::events::relation::Thread;
+use matrix_sdk::ruma::events::relation::{Reply, Thread};
 use matrix_sdk::ruma::events::room::message::{
     Relation, ReplacementMetadata, RoomMessageEventContent,
 };
 use tracing::warn;
 
+use crate::commands::Anchor;
 use crate::kubsage::{Event, Failure};
 use crate::markdown;
 
@@ -27,17 +29,17 @@ use crate::markdown;
 /// 65 KB. Real answers are a few KB, so only a broken one gets cut.
 const MAX_ANSWER_BYTES: usize = 20_000;
 
-/// Posts `events` as one reply in the thread of `root`: the first event as a new message, every
-/// later one as an edit of it. Sending errors are logged, never returned: the answer is a
+/// Posts `events` as one message at `to`: the first event as a new message, every later one as
+/// an edit of it. Sending errors are logged, never returned: the answer is a
 /// courtesy on top of the alert or question, which is already in the room.
-pub async fn post(room: &Room, root: OwnedEventId, mut events: BoxStream<'static, Event>) {
+pub async fn post(room: &Room, to: Anchor, mut events: BoxStream<'static, Event>) {
     let mut transcript = Transcript::default();
     let mut reply: Option<OwnedEventId> = None;
     while let Some(event) = events.next().await {
         transcript.push(&event);
         let content = content(&transcript.text());
         match &reply {
-            None => reply = send(room, in_thread(content, root.clone())).await,
+            None => reply = send(room, anchored(content, to.clone())).await,
             Some(reply) => {
                 let edit = ReplacementMetadata::new(reply.clone(), Some(Mentions::new()));
                 send(room, content.make_replacement(edit)).await;
@@ -53,9 +55,12 @@ fn content(text: &str) -> RoomMessageEventContent {
     RoomMessageEventContent::text_plain(text).add_mentions(Mentions::new())
 }
 
-/// The thread relation, plus a reply to the root for clients without threads.
-fn in_thread(mut content: RoomMessageEventContent, root: OwnedEventId) -> RoomMessageEventContent {
-    content.relates_to = Some(Relation::Thread(Thread::plain(root.clone(), root)));
+/// A thread relation carries a reply to the root, the fallback for clients without threads.
+fn anchored(mut content: RoomMessageEventContent, to: Anchor) -> RoomMessageEventContent {
+    content.relates_to = Some(match to {
+        Anchor::Thread(root) => Relation::Thread(Thread::plain(root.clone(), root)),
+        Anchor::Reply(event) => Relation::Reply(Reply::with_event_id(event)),
+    });
     content
 }
 
@@ -171,10 +176,20 @@ mod tests {
     #[test]
     fn replies_in_the_thread_of_the_root() {
         let root = OwnedEventId::try_from("$alert:example.org").expect("a valid event ID");
-        let content = in_thread(content("x"), root.clone());
+        let content = anchored(content("x"), Anchor::Thread(root.clone()));
         let Some(Relation::Thread(thread)) = content.relates_to else {
             panic!("not a thread relation: {:?}", content.relates_to);
         };
         assert_eq!(thread.event_id, root);
+    }
+
+    #[test]
+    fn replies_to_the_event() {
+        let command = OwnedEventId::try_from("$ask:example.org").expect("a valid event ID");
+        let content = anchored(content("x"), Anchor::Reply(command.clone()));
+        let Some(Relation::Reply(reply)) = content.relates_to else {
+            panic!("not a reply: {:?}", content.relates_to);
+        };
+        assert_eq!(reply.in_reply_to.event_id, command);
     }
 }

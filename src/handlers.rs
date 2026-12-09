@@ -1,18 +1,16 @@
 //! Matrix event handlers.
 
 use matrix_sdk::event_handler::Ctx;
-use matrix_sdk::ruma::OwnedEventId;
 use matrix_sdk::ruma::events::room::member::StrippedRoomMemberEvent;
 use matrix_sdk::ruma::events::room::message::{
-    AddMentions, ForwardThread, MessageType, OriginalSyncRoomMessageEvent, Relation,
-    RoomMessageEventContent,
+    AddMentions, ForwardThread, MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent,
 };
 use matrix_sdk::{Client, Room, RoomState};
 use tracing::{error, info, warn};
 
 use crate::answer;
 use crate::cluster::Cluster;
-use crate::commands::{self, Env, Output};
+use crate::commands::{self, Anchor, Env, Output};
 use crate::kubsage::Kubsage;
 
 pub async fn on_invite(event: StrippedRoomMemberEvent, client: Client, room: Room) {
@@ -39,7 +37,7 @@ pub async fn on_message(
         return;
     };
     let body = text.body.clone();
-    let thread_root = thread_root(&event);
+    let anchor = Anchor::of(event.content.relates_to.as_ref());
 
     // Commands run in their own task so a slow one doesn't stall the sync loop.
     tokio::spawn(async move {
@@ -47,15 +45,19 @@ pub async fn on_message(
             room: room.clone(),
             cluster,
             kubsage,
-            thread_root: thread_root.clone(),
+            anchor: anchor.clone(),
         };
         let reply = match commands::dispatch(&body, env).await {
             None => return,
             Some(Output::Text(reply)) => reply,
             Some(Output::Answer(events)) => {
-                // In the command's thread, or a new one under the command.
-                let root = thread_root.unwrap_or_else(|| event.event_id.clone());
-                answer::post(&room, root, events).await;
+                // In the command's thread, else a plain reply: threads only when the sender
+                // started one, since some clients can't open them.
+                let to = match anchor {
+                    Some(Anchor::Thread(root)) => Anchor::Thread(root),
+                    _ => Anchor::Reply(event.event_id.clone()),
+                };
+                answer::post(&room, to, events).await;
                 return;
             }
         };
@@ -74,12 +76,4 @@ pub async fn on_message(
             Err(err) => error!(room = %room_id, %sender, command, "sending reply failed: {err:#}"),
         }
     });
-}
-
-/// The root of the thread `event` was sent in.
-fn thread_root(event: &OriginalSyncRoomMessageEvent) -> Option<OwnedEventId> {
-    match &event.content.relates_to {
-        Some(Relation::Thread(thread)) => Some(thread.event_id.clone()),
-        _ => None,
-    }
 }

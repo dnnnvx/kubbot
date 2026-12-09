@@ -1,7 +1,7 @@
-//! `!debug`, sent in the thread of an alert: kubsage explains the problem there.
+//! `!debug`, sent in an alert's thread or as a reply to it: kubsage explains the problem there.
 //!
 //! An alert event carries its problem as typed fields in an extra content key (end-to-end
-//! encrypted like the text), so `!debug` needs no state: it reads the thread's root back.
+//! encrypted like the text), so `!debug` needs no state: it reads the alert back.
 
 use anyhow::Context;
 use matrix_sdk::ruma::events::AnySyncTimelineEvent;
@@ -10,13 +10,13 @@ use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedUserId, UserId};
 use serde::Deserialize;
 
-use super::{Answer, Command, Ctx, Run};
+use super::{Anchor, Answer, Command, Ctx, Run};
 use crate::kubsage;
 
 pub const COMMAND: Command = Command {
     name: "debug",
     usage: "!debug",
-    summary: "In an alert's thread: asks kubsage what's wrong",
+    summary: "In an alert's thread or as a reply to it: asks kubsage what's wrong",
     ops_only: true,
     feature: None,
     run: Run::Answer(|ctx| Box::pin(run(ctx))),
@@ -27,12 +27,14 @@ const FIELD: &str = "net.casasulgorgo.kubsage";
 
 async fn run(ctx: Ctx) -> Answer {
     let kubsage = ctx.kubsage.context("kubsage isn't set up (KUBSAGE_URL)")?;
-    let root = ctx
-        .thread_root
-        .context("send `!debug` in the thread of an alert")?;
+    let alert = ctx
+        .anchor
+        .as_ref()
+        .map(Anchor::event_id)
+        .context("send `!debug` in an alert's thread, or as a reply to it")?;
     let alert = ctx
         .room
-        .event(&root, None)
+        .event(alert, None)
         .await
         .context("fetching the alert")?;
     let client = ctx.room.client();
@@ -66,11 +68,8 @@ fn read(alert: &Raw<AnySyncTimelineEvent>, bot: &UserId) -> anyhow::Result<kubsa
     }
 
     let alert: Alert =
-        serde_json::from_str(alert.json().get()).context("the thread's root isn't readable")?;
-    anyhow::ensure!(
-        alert.sender == bot,
-        "the thread's root isn't one of my alerts"
-    );
+        serde_json::from_str(alert.json().get()).context("the alert isn't readable")?;
+    anyhow::ensure!(alert.sender == bot, "that isn't one of my alerts");
     alert
         .content
         .problem

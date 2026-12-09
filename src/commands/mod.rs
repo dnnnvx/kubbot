@@ -19,6 +19,7 @@ use std::pin::Pin;
 use futures_util::stream::BoxStream;
 use matrix_sdk::Room;
 use matrix_sdk::ruma::OwnedEventId;
+use matrix_sdk::ruma::events::room::message::Relation;
 use tracing::warn;
 
 use crate::cluster::Cluster;
@@ -54,7 +55,7 @@ pub struct Command {
 pub enum Run {
     /// Once, as a reply.
     Text(fn(Ctx) -> BoxFuture<Reply>),
-    /// With kubsage's answer, growing in a thread.
+    /// With kubsage's answer, growing in one message.
     Answer(fn(Ctx) -> BoxFuture<Answer>),
 }
 
@@ -66,7 +67,7 @@ impl Command {
 
 /// Markdown sent back as a reply. An error is reported to the sender and logged.
 pub type Reply = anyhow::Result<String>;
-/// kubsage's events, posted in a thread. An error is reported like a [`Reply`]'s.
+/// kubsage's events, posted as one growing message. An error is reported like a [`Reply`]'s.
 pub type Answer = anyhow::Result<BoxStream<'static, Event>>;
 
 /// What the handler sends back for a command.
@@ -86,8 +87,8 @@ pub struct Ctx {
     pub cluster: Cluster,
     /// `None` when `KUBSAGE_URL` isn't set.
     pub kubsage: Option<Kubsage>,
-    /// The thread the command was sent in, if any.
-    pub thread_root: Option<OwnedEventId>,
+    /// The thread or message the command was sent in reply to, if any.
+    pub anchor: Option<Anchor>,
 }
 
 /// Where a command came from and what it can use: everything in [`Ctx`] but the arguments.
@@ -95,7 +96,36 @@ pub struct Env {
     pub room: Room,
     pub cluster: Cluster,
     pub kubsage: Option<Kubsage>,
-    pub thread_root: Option<OwnedEventId>,
+    pub anchor: Option<Anchor>,
+}
+
+/// Where a message sits: in a thread, or as a plain reply. Clients without threads (Element X
+/// on iOS) can only reply, so commands and answers accept both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    /// In the thread of this root event.
+    Thread(OwnedEventId),
+    /// A reply to this event, outside any thread.
+    Reply(OwnedEventId),
+}
+
+impl Anchor {
+    /// The anchor of a message with `relation`. A reply inside a thread parses as a thread
+    /// relation, so it counts as the thread: its `m.in_reply_to` is only the in-thread quote.
+    pub fn of<C>(relation: Option<&Relation<C>>) -> Option<Self> {
+        match relation? {
+            Relation::Thread(thread) => Some(Self::Thread(thread.event_id.clone())),
+            Relation::Reply(reply) => Some(Self::Reply(reply.in_reply_to.event_id.clone())),
+            _ => None,
+        }
+    }
+
+    /// The thread's root, or the event replied to.
+    pub fn event_id(&self) -> &OwnedEventId {
+        match self {
+            Self::Thread(id) | Self::Reply(id) => id,
+        }
+    }
 }
 
 /// Runs the command in `body`. `None` when `body` isn't a command, so the bot stays quiet.
@@ -111,7 +141,7 @@ pub async fn dispatch(body: &str, env: Env) -> Option<Output> {
         args: args.to_owned(),
         cluster: env.cluster,
         kubsage: env.kubsage,
-        thread_root: env.thread_root,
+        anchor: env.anchor,
     };
     match run(command, ctx).await {
         Ok(output) => Some(output),
@@ -150,6 +180,9 @@ fn find(name: &str) -> Option<&'static Command> {
 
 #[cfg(test)]
 mod tests {
+    use matrix_sdk::ruma::events::relation::{Reply, Thread};
+    use matrix_sdk::ruma::events::room::message::RoomMessageEventContentWithoutRelation;
+
     use super::*;
 
     #[test]
@@ -189,5 +222,37 @@ mod tests {
                 command.name
             );
         }
+    }
+
+    fn id(id: &str) -> OwnedEventId {
+        OwnedEventId::try_from(id).expect("a valid event ID")
+    }
+
+    type Rel = Relation<RoomMessageEventContentWithoutRelation>;
+
+    #[test]
+    fn anchors_a_reply_to_the_event_replied_to() {
+        let relation: Rel = Relation::Reply(Reply::with_event_id(id("$alert:x")));
+        assert_eq!(
+            Anchor::of(Some(&relation)),
+            Some(Anchor::Reply(id("$alert:x")))
+        );
+    }
+
+    #[test]
+    fn anchors_a_reply_in_a_thread_to_the_thread() {
+        let relation: Rel = Relation::Thread(Thread::reply(id("$alert:x"), id("$other:x")));
+        assert_eq!(
+            Anchor::of(Some(&relation)),
+            Some(Anchor::Thread(id("$alert:x")))
+        );
+    }
+
+    #[test]
+    fn leaves_a_plain_message_unanchored() {
+        assert_eq!(
+            Anchor::of::<RoomMessageEventContentWithoutRelation>(None),
+            None
+        );
     }
 }

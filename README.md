@@ -55,9 +55,9 @@ The bot talks to Kubernetes with the in-cluster service account, or the local ku
 
 [kubsage](https://github.com/dnnnvx/kubsage) explains problems and answers questions from the infra docs, with a small local model. It's asked on demand, never on every alert: repeats during the night would keep the model busy for nothing.
 
-- `!debug`, sent in the thread of a stuck pod, Kyverno or Cilium alert, asks kubsage what's wrong. The alert event carries the problem as typed fields in an extra content key (`net.casasulgorgo.kubsage`, end-to-end encrypted like the text), so `!debug` reads the thread's root instead of keeping state, and works after a restart. Only the bot's own events are trusted: anyone in the room could post a message with that key.
-- `!ask <question>` answers from the docs, in a thread under the question.
-- The answer is one reply in the thread, edited with a line per step (`queued`, `asking the model…`, then the answer or why there is none). Each edit carries the whole text, so a lost edit is fixed by the next one. The text is plain, with an empty mention list, so an `@room` in the model's output pings nobody.
+- `!debug`, sent in the thread of a stuck pod, Kyverno or Cilium alert or as a reply to it, asks kubsage what's wrong. The alert event carries the problem as typed fields in an extra content key (`net.casasulgorgo.kubsage`, end-to-end encrypted like the text), so `!debug` reads the alert back instead of keeping state, and works after a restart. Only the bot's own events are trusted: anyone in the room could post a message with that key.
+- `!ask <question>` answers from the docs.
+- The answer goes in the command's thread, or is a plain reply when the command isn't in one: some clients (Element X on iOS) can't open threads, so the bot only uses one you started. It is one message, edited with a line per step (`queued`, `asking the model…`, then the answer or why there is none). Each edit carries the whole text, so a lost edit is fixed by the next one. The text is plain, with an empty mention list, so an `@room` in the model's output pings nobody.
 - When kubsage's queue is full the reply says it's busy; nothing is retried.
 
 Each feature can be switched off with `DISABLED_FEATURES`: its commands are gone (from `!help` too), its alerts don't run, and it needs no permissions. `!problems` lists only what the enabled ones watch.
@@ -112,7 +112,7 @@ The nix dev shell enables it; otherwise run `git config core.hooksPath .githooks
 | `src/alerts.rs` | posts CI runs, pending tofu plans, Kyverno policy failures, invalid network policies and stuck pods to the ops room |
 | `src/problems.rs` | what counts as a problem (failing policies, stuck pods), shared by the alerts and `!problems` |
 | `src/kubsage.rs` | kubsage client: a request in, its NDJSON answer out as typed events |
-| `src/answer.rs` | kubsage's answer as one reply in a thread, edited per event |
+| `src/answer.rs` | kubsage's answer as one message (in a thread or a reply), edited per event |
 | `src/commands/` | command registry, parsing and dispatch, one module per command |
 
 ## Adding a command
@@ -139,6 +139,6 @@ async fn run(ctx: Ctx) -> Reply {
 
 Then declare it with `mod <name>;` in `src/commands/mod.rs` and add it to `ALL`; `!help` picks it up automatically.
 A command that shows cluster state sets `ops_only: true`; one that belongs to a feature sets `feature: Some(Feature::…)` so `DISABLED_FEATURES` turns it off.
-The command gets the room, raw arguments, cluster access, the kubsage client and the thread it was sent in through `Ctx`; an `Err` is logged and reported to the sender.
+The command gets the room, raw arguments, cluster access, the kubsage client and the thread or message it replies to (`Anchor`) through `Ctx`; an `Err` is logged and reported to the sender.
 A command answering with kubsage uses `Run::Answer` and returns its event stream instead of text (see `ask.rs`).
 Each command runs in its own task, so slow ones don't hold up the bot.

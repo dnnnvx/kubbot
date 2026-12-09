@@ -1,4 +1,4 @@
-//! `!ask`: kubsage answers from the infra docs, in a thread under the question.
+//! `!ask`: kubsage answers from the infra docs, as a reply to the question or in its thread.
 
 use anyhow::Context;
 
