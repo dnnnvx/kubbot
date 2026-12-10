@@ -1,8 +1,8 @@
 //! Posts CI runs, pending tofu plans, Kyverno policy failures, invalid Cilium network policies
 //! and stuck pods to the ops room.
 
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::pin::pin;
 use std::time::{Duration, Instant, SystemTime};
@@ -146,7 +146,7 @@ where
 pub struct Alerter {
     pub client: Client,
     pub ops_room: OwnedRoomId,
-    /// A problem that flaps, e.g. a flaky signature check or a crash loop, is posted at most once per this.
+    /// A problem is posted at most once per this: one that flaps stays quiet, one that stays is reminded.
     pub repost_after: Duration,
 }
 
@@ -161,8 +161,8 @@ impl Alerter {
         };
     }
 
-    /// Watches forever, posting each problem `find` sees on an object once,
-    /// when it shows up. `config` narrows the watch server-side, e.g. to
+    /// Watches forever, posting each problem `find` sees on an object when it
+    /// shows up, and again once per `repost_after` while it's still there. `config` narrows the watch server-side, e.g. to
     /// unfinished pods.
     pub async fn watch_problems<K>(
         self,
@@ -352,23 +352,17 @@ impl Running {
     }
 }
 
-/// The problems of each object, to post only the ones it didn't have before:
-/// objects are rewritten often, e.g. Kyverno's reports at every scan. Kept
-/// across restarts, so what broke while the bot was down is posted, and a
-/// restart neither reposts nor forgets what was posted lately.
+/// When each problem was posted, to post it at most once per window: objects
+/// are rewritten often, e.g. Kyverno's reports at every scan. Kept across
+/// restarts, so what broke while the bot was down is posted, and a restart
+/// neither reposts nor forgets what was posted lately.
 #[derive(Default, Serialize, Deserialize)]
 struct Problems {
-    /// The keys of each object's problems, by UID. Objects without any aren't
-    /// kept, so healthy ones cost nothing and their updates never save.
-    keys: HashMap<String, HashSet<String>>,
-    /// When each problem was first posted, by UID then key, so a flapping one stays quiet.
+    /// When each problem was last posted, by UID then key: none is posted again within the window.
     posted: HashMap<String, HashMap<String, SystemTime>>,
     /// Set once a listing is done, or something was saved before: until then, problems are only recorded.
     #[serde(skip)]
     listed: bool,
-    /// The objects of the listing in progress: the ones missing from it were deleted meanwhile.
-    #[serde(skip)]
-    listing: HashSet<String>,
     /// Something to save since the last save.
     #[serde(skip)]
     changed: bool,
@@ -389,22 +383,17 @@ impl Problems {
         }
     }
 
-    /// What to post: problems new on an object, once listed, not posted lately.
+    /// What to post: an object's problems, once listed, not posted lately. One that never
+    /// clears, e.g. a crash loop, is posted again once its last post is forgotten.
     fn change<K: Resource>(
         &mut self,
         event: &watcher::Event<K>,
         find: impl Fn(&K) -> Vec<Problem>,
     ) -> Vec<Post> {
         let object = match event {
-            watcher::Event::Init => {
-                self.listing.clear();
-                return Vec::new();
-            }
+            // A deleted object's posts are forgotten with the window, like any other.
+            watcher::Event::Init | watcher::Event::Delete(_) => return Vec::new(),
             watcher::Event::InitDone => {
-                let listing = mem::take(&mut self.listing);
-                let before = self.keys.len();
-                self.keys.retain(|uid, _| listing.contains(uid));
-                self.changed |= self.keys.len() != before;
                 // Saved right away, so a restart before anything else happens isn't a first start again.
                 self.changed |= !self.listed;
                 self.listed = true;
@@ -417,38 +406,28 @@ impl Problems {
                     &found,
                 ))];
             }
-            watcher::Event::Delete(object) => {
-                if let Some(uid) = object.meta().uid.as_deref() {
-                    self.changed |= self.keys.remove(uid).is_some();
-                }
-                return Vec::new();
-            }
-            // A re-list, after a restart or a watch error, diffs too, catching what broke meanwhile.
+            // A re-list, after a restart or a watch error, is checked too, catching what broke meanwhile.
             watcher::Event::InitApply(object) | watcher::Event::Apply(object) => object,
         };
         let Some(uid) = object.meta().uid.clone() else {
             return Vec::new();
         };
-        if matches!(event, watcher::Event::InitApply(_)) {
-            self.listing.insert(uid.clone());
-        }
         let problems = find(object);
-        let now: HashSet<String> = problems.iter().map(|problem| problem.key.clone()).collect();
-        let before = self.keys.remove(&uid).unwrap_or_default();
-        self.changed |= before != now;
-        if !now.is_empty() {
-            self.keys.insert(uid.clone(), now);
-        }
-        if !self.listed {
-            self.found_first
-                .extend(problems.into_iter().map(|problem| problem.line));
+        // Healthy objects get no entry, so their frequent updates cost nothing and never save.
+        if problems.is_empty() {
             return Vec::new();
         }
         let posted = self.posted.entry(uid).or_default();
+        if !self.listed {
+            // The summary counts as their post, or each would follow it as an alert on the next update.
+            for problem in problems {
+                posted.insert(problem.key, SystemTime::now());
+                self.found_first.push(problem.line);
+            }
+            return Vec::new();
+        }
         let new: Vec<Post> = problems
             .into_iter()
-            .filter(|problem| !before.contains(&problem.key))
-            // Keeps the first post's time, so a steady flapper is reposted once per window.
             .filter(|problem| match posted.entry(problem.key.clone()) {
                 Entry::Vacant(entry) => {
                     entry.insert(SystemTime::now());
@@ -630,7 +609,7 @@ mod tests {
                 .starts_with("**Already broken when the bot started watching:** 1\n\n- 🛡️")
         );
 
-        // A background scan rewrites the same results: quiet. A new failure: posted.
+        // A background scan rewrites the same results: quiet, even right after the summary. A new failure: posted.
         assert!(change(watcher::Event::Apply(report(vec![fail("signed")]))).is_empty());
         let posted = change(watcher::Event::Apply(report(vec![
             fail("signed"),
@@ -643,24 +622,23 @@ mod tests {
                 .starts_with("🛡️ **Kyverno:** `labels` on ReplicaSet")
         );
 
-        // Fixed then broken again: posted again. A re-list catches what failed meanwhile.
-        change(watcher::Event::Apply(report(vec![])));
-        assert_eq!(
-            change(watcher::Event::InitApply(report(vec![fail("signed")]))).len(),
-            1
-        );
-
-        // Flapping again soon after: quiet, until the last post is forgotten.
+        // Flapping: quiet, until the last post is forgotten. A re-list catches what failed meanwhile.
         change(watcher::Event::Apply(report(vec![])));
         assert!(change(watcher::Event::Apply(report(vec![fail("signed")]))).is_empty());
         change(watcher::Event::Apply(report(vec![])));
         problems.forget_posted_older_than(Duration::ZERO);
-        let again = watcher::Event::Apply(report(vec![fail("signed")]));
+        let again = watcher::Event::InitApply(report(vec![fail("signed")]));
         assert_eq!(problems.change(&again, problems::policy_failures).len(), 1);
 
-        let deleted = watcher::Event::Delete(report(vec![]));
-        problems.change(&deleted, problems::policy_failures);
-        assert!(problems.keys.is_empty());
+        // Still failing once its post is forgotten: reminded, then quiet again.
+        problems.forget_posted_older_than(Duration::ZERO);
+        let still = watcher::Event::Apply(report(vec![fail("signed"), fail("labels")]));
+        assert_eq!(problems.change(&still, problems::policy_failures).len(), 2);
+        assert!(
+            problems
+                .change(&still, problems::policy_failures)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -682,7 +660,7 @@ mod tests {
         problems.changed = false;
         problems.change(&healthy, problems::policy_failures);
         assert!(!problems.changed, "a healthy object isn't saved");
-        assert_eq!(problems.keys.len(), 1);
+        assert_eq!(problems.posted.len(), 1);
 
         // Restarted: the saved state comes back as if listed.
         let saved = serde_json::to_vec(&problems).unwrap();
@@ -699,17 +677,6 @@ mod tests {
             1
         );
         assert!(change(watcher::Event::InitDone).is_empty());
-
-        // Deleted while the bot was down: dropped once the listing is done.
-        let event = watcher::Event::InitApply(report("a", vec![fail("signed")]));
-        assert!(
-            problems
-                .change(&watcher::Event::Init, problems::policy_failures)
-                .is_empty()
-        );
-        problems.change(&event, problems::policy_failures);
-        problems.change(&watcher::Event::InitDone, problems::policy_failures);
-        assert_eq!(problems.keys.keys().collect::<Vec<_>>(), ["a"]);
     }
 
     #[test]
