@@ -8,6 +8,7 @@ mod health;
 mod kubsage;
 mod markdown;
 mod problems;
+mod receiver;
 mod session;
 mod store;
 
@@ -62,6 +63,10 @@ async fn main() -> anyhow::Result<()> {
     client.add_event_handler_context(cluster.clone());
     client.add_event_handler_context(kubsage);
     client.add_event_handler_context(alerter.store.clone());
+    if let Some(token) = config.alerts_token.clone() {
+        let watchdog = config.alert_watchdog_after;
+        receiver::serve(config.alerts_addr, token, watchdog, alerter.clone()).await?;
+    }
     client.add_event_handler(handlers::on_invite);
     client.add_event_handler(handlers::on_message);
     if cluster.enabled(Feature::Tekton) {

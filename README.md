@@ -26,6 +26,9 @@ It joins rooms it's invited to and answers `!commands` (`!help` lists them) as r
 | `ALERT_REPOST_HOURS` | no (`24`) | an alert (Kyverno failure, stuck pod, invalid network policy, tofu drift) is posted at most once per this: one that flaps stays quiet in between, one that stays is posted again as a reminder |
 | `POD_STUCK_REASONS` | no (`CrashLoopBackOff,ImagePullBackOff,CreateContainerConfigError`) | comma-separated container waiting reasons that get a pod posted; an OOM kill always does |
 | `KUBSAGE_URL` | no | [kubsage](https://github.com/dnnnvx/kubsage)'s base URL, e.g. `http://kubsage.kubsage.svc.cluster.local:8080`, for `!ask` and `!debug`; unset, they say kubsage isn't set up |
+| `ALERTS_TOKEN` | no | bearer token vmalert sends (`-notifier.bearerTokenFile`), at least 32 characters; unset, there's no alerts receiver |
+| `ALERTS_ADDR` | no (`0.0.0.0:9093`) | where the alerts receiver listens |
+| `ALERT_WATCHDOG_MINUTES` | no (`5`) | how long without vmalert's `Watchdog` before the bot posts that the alerting pipeline is silent |
 | `RUST_LOG` | no | tracing filter, default `info,matrix_sdk=warn` |
 
 Any variable can instead be given as `<NAME>_FILE`, pointing at a file holding the value (for mounted secrets).
@@ -49,7 +52,9 @@ The bot talks to Kubernetes with the in-cluster service account, or the local ku
 - `!kyverno` lists the `fail` results in Kyverno's PolicyReports and ClusterPolicyReports, which cover audit-mode policies and background scans. Each failure is also posted when it first shows up in a report: a background scan rewriting the same results stays quiet. Once it's gone, its message is edited to ✅ resolved, and edited back if it returns within the window. Failures already there the first time the bot starts are posted together as one summary; after that, when each alert was last posted is kept in `store/`, so a restart or upgrade reposts nothing and anything that broke while the bot was down is posted when it's back, and one that flaps or stays is posted at most once per `ALERT_REPOST_HOURS`, so a failure that never clears is reminded at that pace.
 - Containers that are OOM-killed, or waiting for one of `POD_STUCK_REASONS`, are posted the same way, in any namespace, an OOM kill with the container's memory limit. Pods that ran to completion are filtered out by the API server, so finished CI and Job pods cost nothing.
 - `!cilium` lists the CiliumNetworkPolicies and CiliumClusterwideNetworkPolicies whose `Valid` condition is `False`. Cilium skips such a policy entirely, so it enforces nothing, while kube-apiserver and Flux accept it (e.g. empty `ingress: []`/`egress: []`, which looks like default deny). Each one is posted the same way as Kyverno failures.
-- `!problems` lists every alert firing right now: failing Kyverno policies, invalid network policies, stuck pods and tofu drift. It reads the bot's alert store, which the watches fill within seconds of a start.
+- With `ALERTS_TOKEN` set, vmalert's rule alerts arrive on `POST /api/v2/alerts` (Alertmanager's format) and are posted the same way: an alert is its label set, so vmalert resending it every evaluation stays quiet. A rule alert is resolved when vmalert sends it with an `endsAt` in the past, or when its `endsAt` passes without a resend. One with `namespace`, `pod`, `container` and `reason` labels can be `!debug`ged like a stuck pod. The token is checked in constant time before the body is read; the port should also accept only vmalert in its network policy.
+- vmalert's always-firing `Watchdog` is never posted: when none arrives for `ALERT_WATCHDOG_MINUTES`, the bot posts that the alerting pipeline is silent (vmalert, GreptimeDB or the network between them is down), and resolves it when the Watchdog is back. A restart starts the wait afresh.
+- `!problems` lists every alert firing right now: rule alerts, failing Kyverno policies, invalid network policies, stuck pods and tofu drift. It reads the bot's alert store, which the watches fill within seconds of a start.
 
 ## kubsage
 
@@ -107,9 +112,10 @@ The nix dev shell enables it; otherwise run `git config core.hooksPath .githooks
 | `src/config.rs` | environment configuration |
 | `src/session.rs` | login and session persistence |
 | `src/health.rs` | liveness and readiness probes |
+| `src/receiver.rs` | vmalert's alerts on `/api/v2/alerts`, with bearer-token auth |
 | `src/handlers.rs` | Matrix event handlers (invites, messages) |
 | `src/cluster.rs` | Kubernetes access shared by commands and alerts |
-| `src/alerts.rs` | posts CI runs, pending tofu plans, Kyverno policy failures, invalid network policies and stuck pods to the ops room |
+| `src/alerts.rs` | posts CI runs, and the alert store's posts and edits, to the ops room; the bot's own checks |
 | `src/problems.rs` | what counts as a problem (failing policies, stuck pods), as the bot's own checks see it |
 | `src/store.rs` | the alert model and store: identity, repost window, resolve and expiry, what's saved |
 | `src/kubsage.rs` | kubsage client: a request in, its NDJSON answer out as typed events |

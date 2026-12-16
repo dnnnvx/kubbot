@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::kubsage;
 
+/// vmalert's always-firing rule: proof that rules are evaluated and reach the bot. Never posted.
+const WATCHDOG: &str = "Watchdog";
+
 /// Sorted, so the same labels always make the same [`Key`].
 pub type Labels = BTreeMap<String, String>;
 
@@ -103,6 +106,9 @@ pub struct Store {
     first_start: bool,
     /// Something to save since the last [`Store::saved`].
     changed: bool,
+    /// When the Watchdog last came. Not saved: the first check starts it at "now", a grace period
+    /// after a restart.
+    watchdog_seen: Option<Timestamp>,
 }
 
 impl Store {
@@ -115,6 +121,7 @@ impl Store {
             first_start,
             // Saved right away, so a restart before anything happens isn't a first start again.
             changed: first_start,
+            watchdog_seen: None,
         }
     }
 
@@ -126,6 +133,17 @@ impl Store {
     /// which also reminds of one that never clears. An `ends_at` already past resolves it:
     /// that's how vmalert sends a resolution.
     pub fn fire(&mut self, mut alert: Alert, now: Timestamp) -> Option<Action> {
+        if alert
+            .labels
+            .get("alertname")
+            .is_some_and(|name| name == WATCHDOG)
+        {
+            // Resolved means vmalert stopped evaluating it: only a firing one counts.
+            if alert.ends_at.is_none_or(|ends_at| ends_at > now) {
+                self.watchdog_seen = Some(now);
+            }
+            return None;
+        }
         let key = alert.key();
         if alert.ends_at.is_some_and(|ends_at| ends_at <= now) {
             return self.resolve(&key, now);
@@ -180,10 +198,6 @@ impl Store {
 
     /// Resolves the alerts whose `ends_at` passed without a resend, e.g. after vmalert's
     /// resolution was lost.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the alerts receiver expires rule alerts")
-    )]
     pub fn expire(&mut self, now: Timestamp) -> Vec<Action> {
         let expired: Vec<Key> = self
             .active
@@ -204,6 +218,28 @@ impl Store {
         self.posted
             .retain(|key, posted| active.contains_key(key) || within(posted.at, now, repost_after));
         self.changed |= self.posted.len() != before;
+    }
+
+    /// Fires "alerting pipeline silent" once no Watchdog came for `after`, which covers vmalert,
+    /// GreptimeDB and the network between them and the bot; resolves it once one comes again.
+    pub fn check_watchdog(&mut self, now: Timestamp, after: Duration) -> Option<Action> {
+        let after = SignedDuration::try_from(after).unwrap_or(SignedDuration::MAX);
+        let seen = *self.watchdog_seen.get_or_insert(now);
+        let summary = format!(
+            "🔴 **Alerting pipeline silent:** no Watchdog from vmalert for {} minutes, so no rule alert can arrive",
+            after.as_mins()
+        );
+        let alert = Alert {
+            labels: [("alertname".to_owned(), "AlertingPipelineSilent".to_owned())].into(),
+            annotations: [("summary".to_owned(), summary)].into(),
+            starts_at: now,
+            ends_at: None,
+            details: None,
+        };
+        match within(seen, now, after) {
+            true => self.resolve(&alert.key(), now),
+            false => self.fire(alert, now),
+        }
     }
 
     /// Firing right now, in key order.
@@ -360,6 +396,43 @@ mod tests {
         store.forget(at(60));
         assert!(store.posted.is_empty());
         assert!(store.saved().is_some());
+    }
+
+    #[test]
+    fn watchdog_is_never_posted_and_its_silence_is() {
+        let mut store = Store::load(None, HOUR);
+        let watchdog = |ends_at| Alert {
+            labels: Labels::from([("alertname".to_owned(), WATCHDOG.to_owned())]),
+            ..alert("Watchdog", Some(ends_at))
+        };
+        let after = Duration::from_secs(5 * 60);
+
+        // A restart starts the grace period: quiet until `after` passes without a Watchdog.
+        assert_eq!(store.check_watchdog(at(0), after), None);
+        assert_eq!(store.fire(watchdog(at(3)), at(1)), None);
+        assert_eq!(store.active().count(), 0);
+        assert_eq!(store.check_watchdog(at(5), after), None);
+        // A resolved Watchdog doesn't count as seen.
+        assert_eq!(store.fire(watchdog(at(2)), at(4)), None);
+        let Some(Action::Post(silent)) = store.check_watchdog(at(6), after) else {
+            panic!("silence not posted");
+        };
+        assert!(silent.summary().starts_with(
+            "🔴 **Alerting pipeline silent:** no Watchdog from vmalert for 5 minutes"
+        ));
+        assert_eq!(
+            store.check_watchdog(at(7), after),
+            None,
+            "posted once per window"
+        );
+
+        store.sent(&silent.key(), event());
+        store.fire(watchdog(at(10)), at(8));
+        assert!(matches!(
+            store.check_watchdog(at(8), after),
+            Some(Action::Resolve(..))
+        ));
+        assert_eq!(store.active().count(), 0);
     }
 
     #[test]

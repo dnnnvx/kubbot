@@ -152,6 +152,40 @@ impl Alerter {
         changed
     }
 
+    /// Fires what a source sent, or resolves it when its `ends_at` passed, and returns what to send.
+    pub async fn fire(&self, alerts: Vec<Alert>) -> Vec<Action> {
+        self.change(|store, now| {
+            alerts
+                .into_iter()
+                .filter_map(|alert| store.fire(alert, now))
+                .collect()
+        })
+        .await
+    }
+
+    pub async fn send_all(self, actions: Vec<Action>) {
+        for action in actions {
+            self.send(action).await;
+        }
+    }
+
+    /// Forever: resolves the alerts whose `ends_at` passed without a resend, and alerts when
+    /// no Watchdog came for `watchdog_after`.
+    pub async fn check_every(self, every: Duration, watchdog_after: Duration) {
+        let mut ticks = tokio::time::interval(every);
+        loop {
+            ticks.tick().await;
+            let actions = self
+                .change(|store, now| {
+                    let mut actions = store.expire(now);
+                    actions.extend(store.check_watchdog(now, watchdog_after));
+                    actions
+                })
+                .await;
+            self.clone().send_all(actions).await;
+        }
+    }
+
     async fn send(&self, action: Action) {
         let (client, room) = (&self.client, &self.ops_room);
         match action {

@@ -44,6 +44,12 @@ pub struct Config {
     /// kubsage's base URL, e.g. `http://kubsage.kubsage.svc.cluster.local:8080`. Unset: `!ask`
     /// and `!debug` answer that kubsage isn't set up.
     pub kubsage_url: Option<String>,
+    /// Where vmalert posts alerts (`/api/v2/alerts`).
+    pub alerts_addr: SocketAddr,
+    /// How long without vmalert's Watchdog before the bot alerts that the pipeline is silent.
+    pub alert_watchdog_after: Duration,
+    /// The bearer token vmalert sends. Unset: no receiver, only the bot's own checks alert.
+    pub alerts_token: Option<String>,
     /// Areas switched off: their commands, alerts and watches don't run.
     pub disabled: Vec<Feature>,
 }
@@ -120,6 +126,22 @@ impl Config {
                 "CrashLoopBackOff,ImagePullBackOff,CreateContainerConfigError",
             )?,
             kubsage_url: var("KUBSAGE_URL")?,
+            alerts_addr: var("ALERTS_ADDR")?
+                .as_deref()
+                .unwrap_or("0.0.0.0:9093")
+                .parse()
+                .context("ALERTS_ADDR must be <ip>:<port>")?,
+            alert_watchdog_after: Duration::from_secs(60 * positive("ALERT_WATCHDOG_MINUTES", 5)?),
+            alerts_token: var("ALERTS_TOKEN")?
+                .map(|token| {
+                    // A guessable token would let anything that reaches the port post alerts.
+                    anyhow::ensure!(
+                        token.len() >= 32,
+                        "ALERTS_TOKEN must be at least 32 characters"
+                    );
+                    Ok(token)
+                })
+                .transpose()?,
             disabled,
         })
     }
