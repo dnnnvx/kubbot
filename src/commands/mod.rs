@@ -25,6 +25,7 @@ use tracing::warn;
 use crate::cluster::Cluster;
 use crate::config::Feature;
 use crate::kubsage::{Event, Kubsage};
+use crate::store::Shared;
 
 /// Every registered command, in `!help` order.
 pub const ALL: &[Command] = &[
@@ -87,6 +88,8 @@ pub struct Ctx {
     pub cluster: Cluster,
     /// `None` when `KUBSAGE_URL` isn't set.
     pub kubsage: Option<Kubsage>,
+    /// Every alert firing right now.
+    pub alerts: Shared,
     /// The thread or message the command was sent in reply to, if any.
     pub anchor: Option<Anchor>,
 }
@@ -96,6 +99,7 @@ pub struct Env {
     pub room: Room,
     pub cluster: Cluster,
     pub kubsage: Option<Kubsage>,
+    pub alerts: Shared,
     pub anchor: Option<Anchor>,
 }
 
@@ -141,6 +145,7 @@ pub async fn dispatch(body: &str, env: Env) -> Option<Output> {
         args: args.to_owned(),
         cluster: env.cluster,
         kubsage: env.kubsage,
+        alerts: env.alerts,
         anchor: env.anchor,
     };
     match run(command, ctx).await {

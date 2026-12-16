@@ -1,41 +1,46 @@
-//! What counts as wrong in the cluster, shared by the alerts and `!problems`.
+//! What counts as wrong in the cluster, as kubbot's own checks see it.
 
+use jiff::Timestamp;
 use k8s_openapi::api::core::v1::{ContainerStatus, Pod};
-use kube::api::{DynamicObject, ListParams};
+use kube::api::DynamicObject;
 
-use crate::cluster::{self, Cluster, UNFINISHED_PODS};
 use crate::commands::{cilium, kyverno};
-use crate::config::Feature;
 use crate::kubsage;
 use crate::markdown::{MAX_LIST_BYTES, bullets};
+use crate::store::{Alert, Labels};
 
 /// Something wrong with an object, as `find` sees it.
 pub struct Problem {
-    /// Tells it apart from the object's other problems, e.g. the policy and rule.
-    pub key: String,
+    /// Its identity: the check as `alertname`, and what it's about.
+    pub labels: Labels,
     /// For people: the alert's text.
     pub line: String,
     /// For kubsage: the same problem as typed fields. `None` when kubsage can't diagnose it.
     pub details: Option<kubsage::Problem>,
 }
 
-/// Every problem in the cluster right now.
-pub async fn current(cluster: &Cluster) -> anyhow::Result<Vec<Problem>> {
-    let mut found = Vec::new();
-    if cluster.enabled(Feature::Kyverno) {
-        found.extend(cluster.find_in_policy_reports(policy_failures).await?);
+impl Problem {
+    /// No `ends_at`: it holds until the check no longer finds it.
+    pub fn alert(self, now: Timestamp) -> Alert {
+        Alert {
+            labels: self.labels,
+            annotations: [("summary".to_owned(), self.line)].into(),
+            starts_at: now,
+            ends_at: None,
+            details: self.details,
+        }
     }
-    if cluster.enabled(Feature::Cilium) {
-        found.extend(cluster.find_in_network_policies(invalid_policies).await?);
-    }
-    if cluster.enabled(Feature::Pods) {
-        let pods = ListParams::default().fields(UNFINISHED_PODS);
-        let reasons = &cluster.pod_stuck_reasons;
-        let stuck =
-            cluster::find_in(&cluster.pods(), pods, |pod| stuck_containers(pod, reasons)).await?;
-        found.extend(stuck);
-    }
-    Ok(found)
+}
+
+/// `alertname` and the pairs with a value.
+pub fn labels(alertname: &str, pairs: &[(&str, Option<&str>)]) -> Labels {
+    let pairs = pairs
+        .iter()
+        .filter_map(|(name, value)| Some(((*name).to_owned(), (*value)?.to_owned())));
+    [("alertname".to_owned(), alertname.to_owned())]
+        .into_iter()
+        .chain(pairs)
+        .collect()
 }
 
 /// One message listing `lines` under `title`.
@@ -52,7 +57,15 @@ pub fn policy_failures(report: &DynamicObject) -> Vec<Problem> {
     kyverno::failures(report)
         .iter()
         .map(|failure| Problem {
-            key: format!("{}/{}", failure.policy, failure.rule),
+            labels: labels(
+                "KyvernoPolicyFailure",
+                &[
+                    ("namespace", failure.namespace()),
+                    ("policy", Some(failure.policy)),
+                    ("rule", Some(failure.rule)),
+                    ("resource", Some(&failure.resource())),
+                ],
+            ),
             line: format!("🛡️ **Kyverno:** {}", failure.line()),
             // kubsage reads the events of the report's namespace, so cluster reports can't be diagnosed.
             details: failure
@@ -73,7 +86,13 @@ pub fn invalid_policies(policy: &DynamicObject) -> Vec<Problem> {
     cilium::invalid(policy)
         .iter()
         .map(|invalid| Problem {
-            key: "Valid".to_owned(),
+            labels: labels(
+                "CiliumPolicyInvalid",
+                &[
+                    ("namespace", invalid.policy.metadata.namespace.as_deref()),
+                    ("policy", invalid.policy.metadata.name.as_deref()),
+                ],
+            ),
             line: format!("🧱 **Cilium:** {}", invalid.line()),
             details: Some(kubsage::Problem::CiliumPolicy {
                 namespace: invalid.policy.metadata.namespace.clone(),
@@ -104,7 +123,15 @@ pub fn stuck_containers(pod: &Pod, reasons: &[String]) -> Vec<Problem> {
                 _ => String::new(),
             };
             Some(Problem {
-                key: format!("{}/{reason}", container.name),
+                labels: labels(
+                    "PodStuck",
+                    &[
+                        ("namespace", Some(namespace)),
+                        ("pod", Some(name)),
+                        ("container", Some(&container.name)),
+                        ("reason", Some(reason)),
+                    ],
+                ),
                 line: format!(
                     "💥 **Pod:** `{namespace}/{name}` container `{}`: {reason}{limit}",
                     container.name

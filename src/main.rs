@@ -9,6 +9,7 @@ mod kubsage;
 mod markdown;
 mod problems;
 mod session;
+mod store;
 
 use anyhow::Context;
 use kube::runtime::watcher;
@@ -52,8 +53,15 @@ async fn main() -> anyhow::Result<()> {
         .map(Kubsage::new)
         .transpose()
         .context("building the kubsage client")?;
+    let alerter = alerts::Alerter::load(
+        client.clone(),
+        cluster.ops_room.clone(),
+        config.alert_repost_after,
+    )
+    .await;
     client.add_event_handler_context(cluster.clone());
     client.add_event_handler_context(kubsage);
+    client.add_event_handler_context(alerter.store.clone());
     client.add_event_handler(handlers::on_invite);
     client.add_event_handler(handlers::on_message);
     if cluster.enabled(Feature::Tekton) {
@@ -63,11 +71,6 @@ async fn main() -> anyhow::Result<()> {
             config.tekton_forget_after,
         ));
     }
-    let alerter = alerts::Alerter {
-        client: client.clone(),
-        ops_room: cluster.ops_room.clone(),
-        repost_after: config.alert_repost_after,
-    };
     if cluster.enabled(Feature::Kyverno) {
         for reports in [cluster.policy_reports(), cluster.cluster_policy_reports()] {
             let watch = alerter.clone().watch_problems(
@@ -96,13 +99,15 @@ async fn main() -> anyhow::Result<()> {
         let reasons = cluster.pod_stuck_reasons.clone();
         let unfinished = watcher::Config::default().fields(cluster::UNFINISHED_PODS);
         tokio::spawn(
-            alerter.watch_problems(cluster.pods(), unfinished, move |pod| {
-                problems::stuck_containers(pod, &reasons)
-            }),
+            alerter
+                .clone()
+                .watch_problems(cluster.pods(), unfinished, move |pod| {
+                    problems::stuck_containers(pod, &reasons)
+                }),
         );
     }
     if cluster.enabled(Feature::Tofu) {
-        tokio::spawn(alerts::poll_tofu(client.clone(), cluster, config.tofu_poll));
+        tokio::spawn(alerter.poll_tofu(cluster, config.tofu_poll));
     }
     let user = client.user_id().context("no user ID after login")?;
     info!(%user, "ready");

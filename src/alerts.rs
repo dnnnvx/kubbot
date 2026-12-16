@@ -1,14 +1,15 @@
-//! Posts CI runs, pending tofu plans, Kyverno policy failures, invalid Cilium network policies
-//! and stuck pods to the ops room.
+//! Posts CI runs to the ops room, and the alerts of the store: pending tofu plans, Kyverno policy
+//! failures, invalid Cilium network policies and stuck pods.
 
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Debug;
 use std::pin::pin;
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use std::{future, mem};
 
 use futures_util::{Stream, StreamExt};
+use jiff::Timestamp;
 use k8s_openapi::serde::de::DeserializeOwned;
 use kube::api::DynamicObject;
 use kube::runtime::{WatchStreamExt, watcher};
@@ -19,7 +20,7 @@ use matrix_sdk::ruma::events::room::message::{
 };
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, RoomId};
 use matrix_sdk::{Client, Room};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tracing::{error, info, warn};
 
 use crate::cluster::{Cluster, RunState, run_link, run_name, run_state};
@@ -28,6 +29,7 @@ use crate::commands::tofu::Plan;
 use crate::kubsage;
 use crate::markdown::{code_block, tail};
 use crate::problems::{self, Problem};
+use crate::store::{Action, Alert, Key, Shared, Store};
 
 /// Enough for the error, short enough to read in a chat. An event caps at 65 KB.
 const MAX_LOG_BYTES: usize = 4_000;
@@ -96,34 +98,6 @@ async fn post_end(
     }
 }
 
-/// Checks forever, the first time right away. A pending plan is posted at every
-/// check, as a reminder of the drift, once its text is stored.
-pub async fn poll_tofu(client: Client, cluster: Cluster, every: Duration) {
-    let mut ticks = tokio::time::interval(every);
-    loop {
-        ticks.tick().await;
-        let plan = match Plan::fetch(&cluster).await {
-            Ok(plan) => plan,
-            Err(err) => {
-                warn!("checking the tofu plan failed: {err:#}");
-                continue;
-            }
-        };
-        if plan.stored_pending().is_none() {
-            continue;
-        }
-        let text = match plan.render() {
-            Ok(text) => text,
-            Err(err) => {
-                error!("rendering the tofu plan failed: {err:#}");
-                continue;
-            }
-        };
-        let content = RoomMessageEventContent::text_markdown(format!("🟠 Drift\n\n{text}"));
-        post(&client, &cluster.ops_room, content).await;
-    }
-}
-
 /// A watch's events, forever. The watcher re-lists and retries by itself; errors are only logged.
 fn events<K>(api: Api<K>, config: watcher::Config) -> impl Stream<Item = watcher::Event<K>>
 where
@@ -141,29 +115,67 @@ where
         })
 }
 
-/// Where problems are posted, and how often a flapping one may be.
+/// Where the last post of each alert is kept across restarts, in the bot's store.
+const POSTED_KEY: &str = "alerts.posted";
+
+/// Sends what the alert store decides to the ops room: every source of alerts goes through it.
 #[derive(Clone)]
 pub struct Alerter {
     pub client: Client,
     pub ops_room: OwnedRoomId,
-    /// A problem is posted at most once per this: one that flaps stays quiet, one that stays is reminded.
-    pub repost_after: Duration,
+    pub store: Shared,
 }
 
 impl Alerter {
-    /// Posts the problem, carrying its typed fields for a later `!debug` when kubsage can
-    /// diagnose it.
-    async fn alert(&self, problem: Problem) {
-        let content = RoomMessageEventContent::text_markdown(problem.line);
-        match &problem.details {
-            Some(details) => post_debuggable(&self.client, &self.ops_room, &content, details).await,
-            None => post(&self.client, &self.ops_room, content).await,
-        };
+    /// A problem is posted at most once per `repost_after`: one that flaps stays quiet, one that
+    /// stays is reminded.
+    pub async fn load(client: Client, ops_room: OwnedRoomId, repost_after: Duration) -> Self {
+        let saved = load(&client, POSTED_KEY).await;
+        let store = Arc::new(tokio::sync::Mutex::new(Store::load(saved, repost_after)));
+        Self {
+            client,
+            ops_room,
+            store,
+        }
     }
 
-    /// Watches forever, posting each problem `find` sees on an object when it
-    /// shows up, and again once per `repost_after` while it's still there. `config` narrows the watch server-side, e.g. to
-    /// unfinished pods.
+    /// Changes the store and saves it before unlocking, so saves land in order. Sending happens
+    /// after: the store isn't locked while Matrix is slow.
+    async fn change<T>(&self, change: impl FnOnce(&mut Store, Timestamp) -> T) -> T {
+        let mut store = self.store.lock().await;
+        let now = Timestamp::now();
+        let changed = change(&mut store, now);
+        store.forget(now);
+        if let Some(saved) = store.saved() {
+            save(&self.client, POSTED_KEY, saved).await;
+        }
+        changed
+    }
+
+    async fn send(&self, action: Action) {
+        let (client, room) = (&self.client, &self.ops_room);
+        match action {
+            Action::Post(alert) => {
+                let content = RoomMessageEventContent::text_markdown(alert.text());
+                let sent = match &alert.details {
+                    Some(details) => post_debuggable(client, room, &content, details).await,
+                    None => post(client, room, content).await,
+                };
+                if let Some(event) = sent {
+                    let key = alert.key();
+                    self.change(|store, _| store.sent(&key, event)).await;
+                }
+            }
+            Action::Refire(alert, event) => edit(client, room, event, alert.text()).await,
+            Action::Resolve(alert, event) => {
+                let text = format!("✅ **Resolved:** {}", alert.text());
+                edit(client, room, event, text).await;
+            }
+        }
+    }
+
+    /// Watches forever, firing each problem `find` sees on an object and resolving it once the
+    /// object no longer has it. `config` narrows the watch server-side, e.g. to unfinished pods.
     pub async fn watch_problems<K>(
         self,
         api: Api<K>,
@@ -172,25 +184,84 @@ impl Alerter {
     ) where
         K: Resource + Clone + DeserializeOwned + Debug + Send + 'static,
     {
-        let key = format!("tekton.problems{}", api.resource_url());
-        let mut problems = Problems::load(&self.client, &key).await;
+        let mut watched = Watched::new(self.store.lock().await.first_start());
         let mut events = pin!(events(api, config));
         while let Some(event) = events.next().await {
-            problems.forget_posted_older_than(self.repost_after);
-            for change in problems.change(&event, &find) {
+            let posts = self
+                .change(|store, now| watched.change(&event, &find, store, now))
+                .await;
+            for change in posts {
                 match change {
                     Post::Summary(text) => {
                         let content = RoomMessageEventContent::text_markdown(text);
                         post(&self.client, &self.ops_room, content).await;
                     }
-                    Post::New(problem) => self.alert(problem).await,
+                    Post::Send(action) => self.send(action).await,
                 }
-            }
-            if mem::take(&mut problems.changed) {
-                save(&self.client, &key, &problems).await;
             }
         }
     }
+
+    /// Checks forever, the first time right away. A pending plan fires once its text is stored,
+    /// and resolves once it's applied.
+    pub async fn poll_tofu(self, cluster: Cluster, every: Duration) {
+        let (namespace, name) = (&cluster.tofu_namespace, &cluster.tofu_terraform);
+        let labels = problems::labels(
+            "TofuDrift",
+            &[("namespace", Some(namespace)), ("terraform", Some(name))],
+        );
+        let key = Key::of(&labels);
+        let mut ticks = tokio::time::interval(every);
+        loop {
+            ticks.tick().await;
+            let plan = match Plan::fetch(&cluster).await {
+                Ok(plan) => plan,
+                Err(err) => {
+                    warn!("checking the tofu plan failed: {err:#}");
+                    continue;
+                }
+            };
+            let description = match plan.stored_pending().map(|_| plan.render()) {
+                None => None,
+                Some(Ok(text)) => Some(text),
+                Some(Err(err)) => {
+                    error!("rendering the tofu plan failed: {err:#}");
+                    continue;
+                }
+            };
+            let action = self
+                .change(|store, now| match description {
+                    None => store.resolve(&key, now),
+                    Some(description) => {
+                        let summary =
+                            format!("🟠 **Drift:** tofu `{namespace}/{name}` has a plan to apply");
+                        let alert = Alert {
+                            labels: labels.clone(),
+                            annotations: [
+                                ("summary".to_owned(), summary),
+                                ("description".to_owned(), description),
+                            ]
+                            .into(),
+                            starts_at: now,
+                            ends_at: None,
+                            details: None,
+                        };
+                        store.fire(alert, now)
+                    }
+                })
+                .await;
+            if let Some(action) = action {
+                self.send(action).await;
+            }
+        }
+    }
+}
+
+/// Edits the message of `event` into `text`, which clients don't notify of.
+async fn edit(client: &Client, room_id: &RoomId, event: OwnedEventId, text: String) {
+    let content = RoomMessageEventContent::text_markdown(text)
+        .make_replacement(ReplacementMetadata::new(event, None));
+    post(client, room_id, content).await;
 }
 
 /// Sends to the ops room. The event ID is what a later edit refers to.
@@ -254,25 +325,6 @@ fn log_sent(
         Err(err) => {
             error!(room = %room_id, alert, "sending alert failed: {err:#}");
             None
-        }
-    }
-}
-
-/// A message for the ops room from [`Problems::change`].
-enum Post {
-    /// What the first listing of a first start found, in one message. Never diagnosed: a restart
-    /// would queue a diagnosis for every old problem at once.
-    Summary(String),
-    /// A problem that just showed up.
-    New(Problem),
-}
-
-#[cfg(test)]
-impl Post {
-    fn text(&self) -> &str {
-        match self {
-            Self::Summary(text) => text,
-            Self::New(problem) => &problem.line,
         }
     }
 }
@@ -352,106 +404,124 @@ impl Running {
     }
 }
 
-/// When each problem was posted, to post it at most once per window: objects
-/// are rewritten often, e.g. Kyverno's reports at every scan. Kept across
-/// restarts, so what broke while the bot was down is posted, and a restart
-/// neither reposts nor forgets what was posted lately.
-#[derive(Default, Serialize, Deserialize)]
-struct Problems {
-    /// When each problem was last posted, by UID then key: none is posted again within the window.
-    posted: HashMap<String, HashMap<String, SystemTime>>,
-    /// Set once a listing is done, or something was saved before: until then, problems are only recorded.
-    #[serde(skip)]
-    listed: bool,
-    /// Something to save since the last save.
-    #[serde(skip)]
-    changed: bool,
-    /// What the first listing of a first start found, posted as one summary when it's done.
-    #[serde(skip)]
+/// A message for the ops room from [`Watched::change`].
+#[expect(
+    clippy::large_enum_variant,
+    reason = "short-lived: a few per watch event"
+)]
+enum Post {
+    /// What the first listing of a first start found, in one message. Never diagnosed: a restart
+    /// would queue a diagnosis for every old problem at once.
+    Summary(String),
+    Send(Action),
+}
+
+/// What one watch knows of its objects, to resolve the alerts that went away. Only in memory: a
+/// restart lists again, and what's still broken fires again, quiet within the repost window.
+#[derive(Default)]
+struct Watched {
+    /// The keys of each object's alerts at its last event, by UID. Healthy objects get no entry,
+    /// so their frequent updates cost nothing.
+    alerts: HashMap<String, BTreeSet<Key>>,
+    /// The UIDs the listing in progress has seen.
+    listing: Option<HashSet<String>>,
+    /// The first listing of a first start: what it finds is summed up, not posted one by one.
+    summarizing: bool,
     found_first: Vec<String>,
 }
 
-impl Problems {
-    /// Nothing saved means a first start: what's already broken stays quiet.
-    async fn load(client: &Client, key: &str) -> Self {
-        let Some(saved) = load::<Self>(client, key).await else {
-            return Self::default();
-        };
+impl Watched {
+    fn new(first_start: bool) -> Self {
         Self {
-            listed: true,
-            ..saved
+            summarizing: first_start,
+            ..Self::default()
         }
     }
 
-    /// What to post: an object's problems, once listed, not posted lately. One that never
-    /// clears, e.g. a crash loop, is posted again once its last post is forgotten.
     fn change<K: Resource>(
         &mut self,
         event: &watcher::Event<K>,
         find: impl Fn(&K) -> Vec<Problem>,
+        store: &mut Store,
+        now: Timestamp,
     ) -> Vec<Post> {
-        let object = match event {
-            // A deleted object's posts are forgotten with the window, like any other.
-            watcher::Event::Init | watcher::Event::Delete(_) => return Vec::new(),
-            watcher::Event::InitDone => {
-                // Saved right away, so a restart before anything else happens isn't a first start again.
-                self.changed |= !self.listed;
-                self.listed = true;
-                let found = mem::take(&mut self.found_first);
-                if found.is_empty() {
-                    return Vec::new();
-                }
-                return vec![Post::Summary(problems::summary(
-                    "Already broken when the bot started watching",
-                    &found,
-                ))];
-            }
+        let mut posts = Vec::new();
+        match event {
+            watcher::Event::Init => self.listing = Some(HashSet::new()),
             // A re-list, after a restart or a watch error, is checked too, catching what broke meanwhile.
-            watcher::Event::InitApply(object) | watcher::Event::Apply(object) => object,
-        };
-        let Some(uid) = object.meta().uid.clone() else {
-            return Vec::new();
-        };
-        let problems = find(object);
-        // Healthy objects get no entry, so their frequent updates cost nothing and never save.
-        if problems.is_empty() {
-            return Vec::new();
-        }
-        let posted = self.posted.entry(uid).or_default();
-        if !self.listed {
-            // The summary counts as their post, or each would follow it as an alert on the next update.
-            for problem in problems {
-                posted.insert(problem.key, SystemTime::now());
-                self.found_first.push(problem.line);
-            }
-            return Vec::new();
-        }
-        let new: Vec<Post> = problems
-            .into_iter()
-            .filter(|problem| match posted.entry(problem.key.clone()) {
-                Entry::Vacant(entry) => {
-                    entry.insert(SystemTime::now());
-                    true
+            watcher::Event::InitApply(object) => {
+                if let (Some(listing), Some(uid)) = (&mut self.listing, &object.meta().uid) {
+                    listing.insert(uid.clone());
                 }
-                Entry::Occupied(_) => false,
-            })
-            .map(Post::New)
-            .collect();
-        self.changed |= !new.is_empty();
-        new
+                self.apply(object, find, store, now, &mut posts);
+            }
+            watcher::Event::Apply(object) => self.apply(object, find, store, now, &mut posts),
+            watcher::Event::Delete(object) => {
+                if let Some(uid) = &object.meta().uid {
+                    self.clear(uid, store, now, &mut posts);
+                }
+            }
+            watcher::Event::InitDone => {
+                // Deleted while the watch was down: a re-list sends no `Delete` for them.
+                if let Some(listed) = self.listing.take() {
+                    let gone: Vec<String> = self
+                        .alerts
+                        .keys()
+                        .filter(|uid| !listed.contains(*uid))
+                        .cloned()
+                        .collect();
+                    for uid in gone {
+                        self.clear(&uid, store, now, &mut posts);
+                    }
+                }
+                let found = mem::take(&mut self.found_first);
+                if mem::take(&mut self.summarizing) && !found.is_empty() {
+                    let title = "Already broken when the bot started watching";
+                    posts.push(Post::Summary(problems::summary(title, &found)));
+                }
+            }
+        }
+        posts
     }
 
-    fn forget_posted_older_than(&mut self, age: Duration) {
-        let count = |posted: &HashMap<String, HashMap<String, SystemTime>>| {
-            posted.values().map(HashMap::len).sum::<usize>()
+    /// Fires the object's problems, and resolves those it had at its last event and lost.
+    fn apply<K: Resource>(
+        &mut self,
+        object: &K,
+        find: impl Fn(&K) -> Vec<Problem>,
+        store: &mut Store,
+        now: Timestamp,
+        posts: &mut Vec<Post>,
+    ) {
+        let Some(uid) = object.meta().uid.clone() else {
+            return;
         };
-        let before = count(&self.posted);
-        for posted in self.posted.values_mut() {
-            // A clock set back makes `elapsed` fail: kept, as if just posted.
-            posted.retain(|_, at| at.elapsed().map_or(true, |elapsed| elapsed < age));
+        let mut keys = BTreeSet::new();
+        for problem in find(object) {
+            let alert = problem.alert(now);
+            keys.insert(alert.key());
+            match store.fire(alert, now) {
+                // The summary counts as their post, or each would follow it as an alert on the next update.
+                Some(Action::Post(alert)) if self.summarizing => {
+                    self.found_first.push(alert.summary().to_owned());
+                }
+                Some(action) => posts.push(Post::Send(action)),
+                None => {}
+            }
         }
-        self.posted.retain(|_, posted| !posted.is_empty());
-        self.changed |= count(&self.posted) != before;
+        let had = self.alerts.remove(&uid).unwrap_or_default();
+        for key in had.difference(&keys) {
+            posts.extend(store.resolve(key, now).map(Post::Send));
+        }
+        if !keys.is_empty() {
+            self.alerts.insert(uid, keys);
+        }
+    }
+
+    fn clear(&mut self, uid: &str, store: &mut Store, now: Timestamp, posts: &mut Vec<Post>) {
+        for key in self.alerts.remove(uid).unwrap_or_default() {
+            posts.extend(store.resolve(&key, now).map(Post::Send));
+        }
     }
 }
 
@@ -509,6 +579,7 @@ fn message(dashboard_url: &str, run: &DynamicObject, logs: Option<&str>) -> Stri
 mod tests {
     use super::*;
     use crate::cluster::test_run;
+    use crate::store::{Saved, at};
 
     fn event_id() -> OwnedEventId {
         "$start:example.org".parse().unwrap()
@@ -562,11 +633,6 @@ mod tests {
         };
         assert_eq!(id, event_id());
         assert!(running.0.is_empty(), "a run whose start failed isn't kept");
-
-        // Alerts: nothing saved is a first start and stays quiet, anything saved diffs.
-        assert!(!Problems::load(&client, "problems").await.listed);
-        save(&client, "problems", &Problems::default()).await;
-        assert!(Problems::load(&client, "problems").await.listed);
     }
 
     #[test]
@@ -588,20 +654,39 @@ mod tests {
         assert!(running.0.is_empty());
     }
 
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    impl Post {
+        fn text(&self) -> String {
+            match self {
+                Self::Summary(text) => text.clone(),
+                Self::Send(Action::Post(alert)) => alert.text(),
+                Self::Send(action) => format!("{action:?}"),
+            }
+        }
+    }
+
+    fn fail(policy: &str) -> serde_json::Value {
+        serde_json::json!({ "policy": policy, "rule": policy, "result": "fail", "message": "no" })
+    }
+
+    fn report(uid: &str, policies: &[&str]) -> DynamicObject {
+        let results: Vec<_> = policies.iter().map(|policy| fail(policy)).collect();
+        crate::commands::kyverno::test_report(uid, &serde_json::json!(results))
+    }
+
     #[test]
     fn posts_each_policy_failure_once() {
-        use serde_json::json;
-
-        use crate::commands::kyverno::test_report;
-
-        let fail = |policy: &str| json!({ "policy": policy, "rule": policy, "result": "fail", "message": "no" });
-        let mut problems = Problems::default();
-        let mut change = |event| problems.change(&event, problems::policy_failures);
+        let mut store = Store::load(None, HOUR);
+        let mut watched = Watched::new(store.first_start());
+        let mut change = |event, minutes| {
+            watched.change(&event, problems::policy_failures, &mut store, at(minutes))
+        };
 
         // Failing at the first start: one summary once listed, not an alert each.
-        let report = |results| test_report("a", &json!(results));
-        assert!(change(watcher::Event::InitApply(report(vec![fail("signed")]))).is_empty());
-        let summary = change(watcher::Event::InitDone);
+        assert!(change(watcher::Event::Init, 0).is_empty());
+        assert!(change(watcher::Event::InitApply(report("a", &["signed"])), 0).is_empty());
+        let summary = change(watcher::Event::InitDone, 0);
         assert_eq!(summary.len(), 1);
         assert!(
             summary[0]
@@ -610,11 +695,8 @@ mod tests {
         );
 
         // A background scan rewrites the same results: quiet, even right after the summary. A new failure: posted.
-        assert!(change(watcher::Event::Apply(report(vec![fail("signed")]))).is_empty());
-        let posted = change(watcher::Event::Apply(report(vec![
-            fail("signed"),
-            fail("labels"),
-        ])));
+        assert!(change(watcher::Event::Apply(report("a", &["signed"])), 1).is_empty());
+        let posted = change(watcher::Event::Apply(report("a", &["signed", "labels"])), 1);
         assert_eq!(posted.len(), 1);
         assert!(
             posted[0]
@@ -622,58 +704,87 @@ mod tests {
                 .starts_with("🛡️ **Kyverno:** `labels` on ReplicaSet")
         );
 
-        // Flapping: quiet, until the last post is forgotten. A re-list catches what failed meanwhile.
-        change(watcher::Event::Apply(report(vec![])));
-        assert!(change(watcher::Event::Apply(report(vec![fail("signed")]))).is_empty());
-        change(watcher::Event::Apply(report(vec![])));
-        problems.forget_posted_older_than(Duration::ZERO);
-        let again = watcher::Event::InitApply(report(vec![fail("signed")]));
-        assert_eq!(problems.change(&again, problems::policy_failures).len(), 1);
+        // Flapping: quiet within the window, nothing to edit as neither post has an event.
+        assert!(change(watcher::Event::Apply(report("a", &[])), 2).is_empty());
+        assert!(change(watcher::Event::Apply(report("a", &["signed"])), 3).is_empty());
 
-        // Still failing once its post is forgotten: reminded, then quiet again.
-        problems.forget_posted_older_than(Duration::ZERO);
-        let still = watcher::Event::Apply(report(vec![fail("signed"), fail("labels")]));
-        assert_eq!(problems.change(&still, problems::policy_failures).len(), 2);
-        assert!(
-            problems
-                .change(&still, problems::policy_failures)
-                .is_empty()
+        // Still failing once the window passed: reminded, then quiet again.
+        let still = || watcher::Event::Apply(report("a", &["signed", "labels"]));
+        assert_eq!(change(still(), 61).len(), 2);
+        assert!(change(still(), 62).is_empty());
+    }
+
+    fn step(
+        watched: &mut Watched,
+        store: &mut Store,
+        event: &watcher::Event<DynamicObject>,
+        minutes: i64,
+    ) -> Vec<Post> {
+        watched.change(event, problems::policy_failures, store, at(minutes))
+    }
+
+    #[test]
+    fn resolves_what_went_away() {
+        let mut store = Store::load(Some(Saved::new()), HOUR);
+        let mut watched = Watched::new(store.first_start());
+        let event: OwnedEventId = "$alert:example.org".parse().unwrap();
+        for object in [report("a", &["signed", "labels"]), report("b", &["limits"])] {
+            for post in step(&mut watched, &mut store, &watcher::Event::Apply(object), 0) {
+                let Post::Send(Action::Post(alert)) = post else {
+                    panic!("not posted");
+                };
+                store.sent(&alert.key(), event.clone());
+            }
+        }
+        let mut resolved = |event| {
+            let posts = step(&mut watched, &mut store, &event, 1);
+            let resolved = |post: &Post| matches!(post, Post::Send(Action::Resolve(..)));
+            posts.iter().filter(|post| resolved(post)).count()
+        };
+
+        // Fixed: resolved. Object deleted: resolved.
+        assert_eq!(resolved(watcher::Event::Apply(report("a", &["signed"]))), 1);
+        assert_eq!(
+            resolved(watcher::Event::Delete(report("b", &["limits"]))),
+            1
         );
+
+        // Deleted while the watch was down: the re-list doesn't list it, so it's resolved at the end.
+        assert_eq!(resolved(watcher::Event::Init), 0);
+        assert_eq!(resolved(watcher::Event::InitApply(report("z", &[]))), 0);
+        assert_eq!(resolved(watcher::Event::InitDone), 1);
+        assert_eq!(store.active().count(), 0);
     }
 
     #[test]
     fn diffs_against_what_was_saved_before_a_restart() {
-        use serde_json::json;
+        let mut store = Store::load(Some(Saved::new()), HOUR);
+        let mut watched = Watched::new(store.first_start());
+        let posts = watched.change(
+            &watcher::Event::Apply(report("a", &["signed"])),
+            problems::policy_failures,
+            &mut store,
+            at(0),
+        );
+        assert_eq!(posts.len(), 1);
+        let saved = store.saved().cloned().expect("a post is saved");
+        watched.change(
+            &watcher::Event::Apply(report("b", &[])),
+            problems::policy_failures,
+            &mut store,
+            at(0),
+        );
+        assert!(store.saved().is_none(), "a healthy object isn't saved");
 
-        use crate::commands::kyverno::test_report;
-
-        let fail = |policy: &str| json!({ "policy": policy, "rule": policy, "result": "fail", "message": "no" });
-        let report = |uid, results| test_report(uid, &json!(results));
-        let mut problems = Problems {
-            listed: true,
-            ..Problems::default()
-        };
-        let event = watcher::Event::Apply(report("a", vec![fail("signed")]));
-        assert_eq!(problems.change(&event, problems::policy_failures).len(), 1);
-        assert!(problems.changed, "a post is saved");
-        let healthy = watcher::Event::Apply(report("b", vec![]));
-        problems.changed = false;
-        problems.change(&healthy, problems::policy_failures);
-        assert!(!problems.changed, "a healthy object isn't saved");
-        assert_eq!(problems.posted.len(), 1);
-
-        // Restarted: the saved state comes back as if listed.
-        let saved = serde_json::to_vec(&problems).unwrap();
-        let mut problems = Problems {
-            listed: true,
-            ..serde_json::from_slice(&saved).unwrap()
-        };
-        let mut change = |event| problems.change(&event, problems::policy_failures);
+        // Restarted: still failing is quiet, broke while the bot was down is posted.
+        let mut store = Store::load(Some(saved), HOUR);
+        let mut watched = Watched::new(store.first_start());
+        let mut change =
+            |event| watched.change(&event, problems::policy_failures, &mut store, at(1));
         assert!(change(watcher::Event::Init).is_empty());
-        // Still failing: quiet. Broke while the bot was down: posted.
-        assert!(change(watcher::Event::InitApply(report("a", vec![fail("signed")]))).is_empty());
+        assert!(change(watcher::Event::InitApply(report("a", &["signed"]))).is_empty());
         assert_eq!(
-            change(watcher::Event::InitApply(report("c", vec![fail("labels")]))).len(),
+            change(watcher::Event::InitApply(report("c", &["labels"]))).len(),
             1
         );
         assert!(change(watcher::Event::InitDone).is_empty());
