@@ -119,8 +119,10 @@ where
 /// How often the bot's own alerts are resent to Alertmanager while they hold.
 const RESEND_EVERY: Duration = Duration::from_secs(60);
 
-/// An alert not resent within this ends by itself in Alertmanager: the bot or its watch died.
-/// Several resends long, so a failed send or a restart resolves nothing.
+/// An alert not resent within this ends by itself in Alertmanager: it was fixed, or the bot or its
+/// watch died. Several resends long, so a failed send or a restart resolves nothing, and a problem
+/// that flaps back within it (a pull retry between `ErrImagePull` and `ImagePullBackOff`, a crash
+/// loop's short runs) stays one alert: Alertmanager merges overlapping ones, keeping the first start.
 const RESEND_LEEWAY: SignedDuration = SignedDuration::from_mins(5);
 
 /// Sends the bot's own checks' alerts to Alertmanager, which groups, posts and repeats them like
@@ -151,14 +153,13 @@ impl Alerter {
         self.send(&new, Timestamp::now() + RESEND_LEEWAY).await;
     }
 
-    /// Sent ending now, so Alertmanager resolves them at once. If that send fails, they still end
-    /// within `RESEND_LEEWAY`, as they're no longer resent.
+    /// No longer resent, so they end within `RESEND_LEEWAY`. Not sent ending now: a flap would
+    /// post a resolve and a new alert each time.
     async fn resolve(&self, keys: &[Key]) {
-        let resolved: Vec<Alert> = {
-            let mut firing = self.firing.lock().await;
-            keys.iter().filter_map(|key| firing.resolve(key)).collect()
-        };
-        self.send(&resolved, Timestamp::now()).await;
+        let mut firing = self.firing.lock().await;
+        for key in keys {
+            firing.resolve(key);
+        }
     }
 
     /// A failure is only logged: the next resend carries what's still firing.
