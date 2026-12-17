@@ -13,7 +13,6 @@ use crate::answer;
 use crate::cluster::Cluster;
 use crate::commands::{self, Anchor, Env, Output};
 use crate::kubsage::Kubsage;
-use crate::store::Shared;
 
 pub async fn on_invite(event: StrippedRoomMemberEvent, client: Client, room: Room) {
     if Some(event.state_key.as_ref()) != client.user_id() {
@@ -31,7 +30,6 @@ pub async fn on_message(
     room: Room,
     Ctx(cluster): Ctx<Cluster>,
     Ctx(kubsage): Ctx<Option<Kubsage>>,
-    Ctx(alerts): Ctx<Shared>,
     Ctx(alertmanager): Ctx<Option<Alertmanager>>,
 ) {
     if room.state() != RoomState::Joined || Some(event.sender.as_ref()) == client.user_id() {
@@ -49,7 +47,6 @@ pub async fn on_message(
             room: room.clone(),
             cluster,
             kubsage,
-            alerts,
             alertmanager,
             anchor: anchor.clone(),
         };

@@ -1,33 +1,41 @@
 //! What counts as wrong in the cluster, as kubbot's own checks see it.
 
+use std::collections::BTreeMap;
+
 use jiff::Timestamp;
 use k8s_openapi::api::core::v1::{ContainerStatus, Pod};
 use kube::api::DynamicObject;
 
 use crate::commands::{cilium, kyverno};
+use crate::firing::{Alert, DEBUG_ANNOTATION, Labels};
 use crate::kubsage;
 use crate::markdown::{MAX_LIST_BYTES, bullets};
-use crate::store::{Alert, Labels};
 
 /// Something wrong with an object, as `find` sees it.
 pub struct Problem {
     /// Its identity: the check as `alertname`, and what it's about.
     pub labels: Labels,
-    /// For people: the alert's text.
-    pub line: String,
+    /// For people: the alert's text, under its `alertname` as rule alerts read.
+    pub summary: String,
     /// For kubsage: the same problem as typed fields. `None` when kubsage can't diagnose it.
     pub details: Option<kubsage::Problem>,
 }
 
 impl Problem {
-    /// No `ends_at`: it holds until the check no longer finds it.
+    /// It holds until the check no longer finds it. A warning, like the rules' that need a look
+    /// but aren't an outage.
     pub fn alert(self, now: Timestamp) -> Alert {
+        let mut labels = self.labels;
+        labels.insert("severity".to_owned(), "warning".to_owned());
+        let mut annotations = BTreeMap::from([("summary".to_owned(), self.summary)]);
+        if let Some(details) = &self.details {
+            let json = serde_json::to_string(details).expect("kubsage problems serialize");
+            annotations.insert(DEBUG_ANNOTATION.to_owned(), json);
+        }
         Alert {
-            labels: self.labels,
-            annotations: [("summary".to_owned(), self.line)].into(),
+            labels,
+            annotations,
             starts_at: now,
-            ends_at: None,
-            details: self.details,
         }
     }
 }
@@ -66,7 +74,7 @@ pub fn policy_failures(report: &DynamicObject) -> Vec<Problem> {
                     ("resource", Some(&failure.resource())),
                 ],
             ),
-            line: format!("🛡️ **Kyverno:** {}", failure.line()),
+            summary: failure.line(),
             // kubsage reads the events of the report's namespace, so cluster reports can't be diagnosed.
             details: failure
                 .namespace()
@@ -93,7 +101,7 @@ pub fn invalid_policies(policy: &DynamicObject) -> Vec<Problem> {
                     ("policy", invalid.policy.metadata.name.as_deref()),
                 ],
             ),
-            line: format!("🧱 **Cilium:** {}", invalid.line()),
+            summary: invalid.line(),
             details: Some(kubsage::Problem::CiliumPolicy {
                 namespace: invalid.policy.metadata.namespace.clone(),
                 name: invalid.policy.metadata.name.clone().unwrap_or_default(),
@@ -132,8 +140,8 @@ pub fn stuck_containers(pod: &Pod, reasons: &[String]) -> Vec<Problem> {
                         ("reason", Some(reason)),
                     ],
                 ),
-                line: format!(
-                    "💥 **Pod:** `{namespace}/{name}` container `{}`: {reason}{limit}",
+                summary: format!(
+                    "`{namespace}/{name}` container `{}`: {reason}{limit}",
                     container.name
                 ),
                 details: Some(kubsage::Problem::Container {
@@ -205,7 +213,7 @@ mod tests {
         let lines = |pod: &Pod| -> Vec<String> {
             stuck_containers(pod, &reasons)
                 .into_iter()
-                .map(|problem| problem.line)
+                .map(|problem| problem.summary)
                 .collect()
         };
         let oom = serde_json::json!({ "terminated": { "exitCode": 137, "reason": "OOMKilled" } });
@@ -214,8 +222,8 @@ mod tests {
         assert_eq!(
             lines(&pod(oom, waiting("ImagePullBackOff"))),
             [
-                "💥 **Pod:** `kyverno/reports-1` container `app`: OOMKilled, memory limit `128Mi`",
-                "💥 **Pod:** `kyverno/reports-1` container `sidecar`: ImagePullBackOff",
+                "`kyverno/reports-1` container `app`: OOMKilled, memory limit `128Mi`",
+                "`kyverno/reports-1` container `sidecar`: ImagePullBackOff",
             ]
         );
         let stuck = stuck_containers(
@@ -265,8 +273,8 @@ mod tests {
         let problems = invalid_policies(&rejected);
         assert_eq!(problems.len(), 1);
         assert_eq!(
-            problems[0].line,
-            "🧱 **Cilium:** clusterwide policy `default-deny` isn't enforced: no rules"
+            problems[0].summary,
+            "clusterwide policy `default-deny` isn't enforced: no rules"
         );
         assert_eq!(
             problems[0].details,

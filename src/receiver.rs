@@ -14,8 +14,10 @@ use axum::extract::State;
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
-use matrix_sdk::ruma::OwnedEventId;
+use jiff::{SignedDuration, Timestamp};
+use matrix_sdk::Client;
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use subtle::ConstantTimeEq;
@@ -24,11 +26,10 @@ use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 
 use crate::alertmanager::{self, Alert};
-use crate::alerts::{self, Alerter};
-use crate::kubsage;
-use crate::store::Labels;
+use crate::firing::{DEBUG_ANNOTATION, Labels};
+use crate::{alerts, kubsage};
 
-/// How often the Watchdog's silence (and the bot's own checks' expiry) is looked at.
+/// How often the Watchdog's silence is looked at.
 const CHECK_EVERY: Duration = Duration::from_secs(30);
 
 /// Binds now, so a taken port fails startup, and serves and checks in the background.
@@ -36,13 +37,15 @@ pub async fn serve(
     addr: SocketAddr,
     token: String,
     watchdog_after: Duration,
-    alerter: Alerter,
+    client: Client,
+    ops_room: OwnedRoomId,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding the alerts receiver to {addr}"))?;
-    tokio::spawn(alerter.clone().check_every(CHECK_EVERY, watchdog_after));
-    let app = router(token, alerter);
+    let receiver = Receiver::new(token, client, ops_room);
+    tokio::spawn(check_watchdog(receiver.clone(), watchdog_after));
+    let app = router(receiver);
     info!(%addr, "alerts receiver listening");
     tokio::spawn(async move {
         if let Err(err) = axum::serve(listener, app).await {
@@ -54,19 +57,28 @@ pub async fn serve(
 
 #[derive(Clone)]
 struct Receiver {
-    alerter: Alerter,
+    client: Client,
+    ops_room: OwnedRoomId,
     token: Arc<str>,
     /// Each open group's message, to edit. Memory only: after a restart a group's next change is
     /// a new message instead of an edit, which loses nothing.
     groups: Arc<Mutex<HashMap<String, OwnedEventId>>>,
+    watchdog: Arc<Mutex<Watchdog>>,
 }
 
-fn router(token: String, alerter: Alerter) -> Router {
-    let receiver = Receiver {
-        alerter,
-        token: token.into(),
-        groups: Arc::default(),
-    };
+impl Receiver {
+    fn new(token: String, client: Client, ops_room: OwnedRoomId) -> Self {
+        Self {
+            client,
+            ops_room,
+            token: token.into(),
+            groups: Arc::default(),
+            watchdog: Arc::new(Mutex::new(Watchdog::new(Timestamp::now()))),
+        }
+    }
+}
+
+fn router(receiver: Receiver) -> Router {
     Router::new()
         .route("/webhook", post(notify))
         .route("/watchdog", post(watchdog))
@@ -138,7 +150,7 @@ async fn notify(State(receiver): State<Receiver>, headers: HeaderMap, body: Byte
     // One at a time: a group's edit must see the event its first post just got.
     let mut groups = receiver.groups.lock().await;
     let known = groups.get(&notification.group_key).cloned();
-    let (client, room) = (&receiver.alerter.client, &receiver.alerter.ops_room);
+    let (client, room) = (&receiver.client, &receiver.ops_room);
     let text = notification.text();
     let sent = match known.filter(|_| !notification.is_new_message()) {
         Some(event) => alerts::edit(client, room, event.clone(), text)
@@ -172,9 +184,74 @@ async fn watchdog(State(receiver): State<Receiver>, headers: HeaderMap, body: By
     };
     // Resolved means vmalert stopped evaluating it: only a firing one counts.
     if notification.status == Status::Firing {
-        receiver.alerter.saw_watchdog().await;
+        receiver.watchdog.lock().await.saw(Timestamp::now());
     }
     StatusCode::OK
+}
+
+/// The pipeline's heartbeat: vmalert's always-firing Watchdog, through Alertmanager. It can't
+/// go through Alertmanager as an alert itself, which is what may be down. Memory only: a restart
+/// starts the wait afresh.
+struct Watchdog {
+    seen: Timestamp,
+    /// The "silent" post, to edit once the Watchdog is back.
+    silent: Option<OwnedEventId>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Heartbeat {
+    Silent,
+    Back(OwnedEventId),
+}
+
+impl Watchdog {
+    fn new(now: Timestamp) -> Self {
+        Self {
+            seen: now,
+            silent: None,
+        }
+    }
+
+    fn saw(&mut self, now: Timestamp) {
+        self.seen = now;
+    }
+
+    /// Silent until its post went out (a failed one is tried again), then back once one came.
+    fn check(&mut self, now: Timestamp, after: SignedDuration) -> Option<Heartbeat> {
+        let quiet = now.duration_since(self.seen) >= after;
+        match (self.silent.is_some(), quiet) {
+            (false, true) => Some(Heartbeat::Silent),
+            (true, false) => self.silent.take().map(Heartbeat::Back),
+            _ => None,
+        }
+    }
+}
+
+/// Forever: posts when no Watchdog came for `after`, which covers vmalert, GreptimeDB,
+/// Alertmanager and the network between them and the bot; edits it once one comes again.
+async fn check_watchdog(receiver: Receiver, after: Duration) {
+    let after = SignedDuration::try_from(after).unwrap_or(SignedDuration::MAX);
+    let text = format!(
+        "🔴 **Alerting pipeline silent:** no Watchdog from vmalert for {} minutes, so no rule alert can arrive",
+        after.as_mins()
+    );
+    let (client, room) = (&receiver.client, &receiver.ops_room);
+    let mut ticks = tokio::time::interval(CHECK_EVERY);
+    loop {
+        ticks.tick().await;
+        let mut watchdog = receiver.watchdog.lock().await;
+        match watchdog.check(Timestamp::now(), after) {
+            None => {}
+            Some(Heartbeat::Silent) => {
+                let content = RoomMessageEventContent::text_markdown(text.clone());
+                watchdog.silent = alerts::post(client, room, content).await;
+            }
+            Some(Heartbeat::Back(event)) => {
+                let resolved = format!("✅ **Resolved:** {text}");
+                alerts::edit(client, room, event, resolved).await;
+            }
+        }
+    }
 }
 
 /// The body is read as bytes (axum caps it at 2 MB) and parsed only once the token matched,
@@ -248,11 +325,17 @@ impl Notification {
         text
     }
 
-    /// kubsage can diagnose an alert about one container, as it does a stuck pod.
+    /// What kubsage needs to diagnose a group of one: the bot's own checks carry it whole, a rule
+    /// alert about one container has it in its labels.
     fn details(&self) -> Option<kubsage::Problem> {
         let [only] = self.alerts.as_slice() else {
             return None;
         };
+        if let Some(json) = only.alert.annotations.get(DEBUG_ANNOTATION) {
+            return serde_json::from_str(json)
+                .inspect_err(|err| warn!("unreadable {DEBUG_ANNOTATION}: {err}"))
+                .ok();
+        }
         let label = |name| only.alert.labels.get(name).cloned();
         Some(kubsage::Problem::Container {
             namespace: label("namespace")?,
@@ -274,14 +357,14 @@ mod tests {
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
-    async fn alerter() -> Alerter {
+    async fn receiver() -> Receiver {
         let client = Client::builder()
             .homeserver_url("http://localhost")
             .build()
             .await
             .unwrap();
         let room = "!ops:example.org".parse().unwrap();
-        Alerter::load(client, room, Duration::from_secs(3600)).await
+        Receiver::new(TOKEN.to_owned(), client, room)
     }
 
     async fn send(path: &str, token: Option<&str>, body: &str) -> StatusCode {
@@ -290,7 +373,7 @@ mod tests {
             request = request.header(AUTHORIZATION, format!("Bearer {token}"));
         }
         let request = request.body(Body::from(body.to_owned())).unwrap();
-        let app = router(TOKEN.to_owned(), alerter().await);
+        let app = router(receiver().await);
         app.oneshot(request).await.unwrap().status()
     }
 
@@ -409,8 +492,43 @@ mod tests {
         assert_eq!(group.details(), None);
     }
 
-    /// The bug this receiver replaced: a post that never reached Matrix was counted as sent, so
-    /// the alert stayed silent for a whole repost window. Here it fails the request instead.
+    #[test]
+    fn the_watchdogs_silence_is_posted_once_and_resolved() {
+        use crate::firing::at;
+
+        let after = SignedDuration::from_mins(5);
+        let mut watchdog = Watchdog::new(at(0));
+        assert_eq!(
+            watchdog.check(at(4), after),
+            None,
+            "a restart's grace period"
+        );
+        assert_eq!(watchdog.check(at(5), after), Some(Heartbeat::Silent));
+        // Not posted (Matrix down): tried again.
+        assert_eq!(watchdog.check(at(6), after), Some(Heartbeat::Silent));
+        let event: OwnedEventId = "$silent:example.org".parse().unwrap();
+        watchdog.silent = Some(event.clone());
+        assert_eq!(watchdog.check(at(7), after), None, "posted once");
+        watchdog.saw(at(8));
+        assert_eq!(watchdog.check(at(8), after), Some(Heartbeat::Back(event)));
+        assert_eq!(watchdog.check(at(9), after), None);
+    }
+
+    #[test]
+    fn the_bots_own_alerts_carry_their_details() {
+        let mut own = alert("firing", "reports-1");
+        let details = kubsage::Problem::CiliumPolicy {
+            namespace: None,
+            name: "default-deny".to_owned(),
+            message: "no rules".to_owned(),
+        };
+        own["annotations"][DEBUG_ANNOTATION] = serde_json::to_string(&details).unwrap().into();
+        let notification = notification("firing", "first notification", &[own]);
+        assert_eq!(notification.details(), Some(details));
+    }
+
+    /// A post that never reached Matrix fails the request, so Alertmanager retries it instead of
+    /// counting it as sent.
     #[tokio::test]
     async fn a_post_that_fails_is_retried_by_alertmanager() {
         // The test client is in no room, so every post fails.

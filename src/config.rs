@@ -37,8 +37,6 @@ pub struct Config {
     pub tofu_poll: Duration,
     /// A CI run tracked this long is forgotten, in case its end was never seen.
     pub tekton_forget_after: Duration,
-    /// A Kyverno failure, stuck pod or invalid network policy that flaps is posted at most once per this.
-    pub alert_repost_after: Duration,
     /// Waiting reasons that make a container stuck. An OOM kill always counts.
     pub pod_stuck_reasons: Vec<String>,
     /// kubsage's base URL, e.g. `http://kubsage.kubsage.svc.cluster.local:8080`. Unset: `!ask`
@@ -50,8 +48,8 @@ pub struct Config {
     pub alert_watchdog_after: Duration,
     /// The bearer token Alertmanager sends. Unset: no receiver, only the bot's own checks alert.
     pub alerts_token: Option<String>,
-    /// Alertmanager's base URL, e.g. `http://alertmanager.observability.svc.cluster.local:9093`,
-    /// for `!problems`. Unset: it lists only the bot's own checks.
+    /// Alertmanager's base URL, e.g. `http://alertmanager.observability.svc.cluster.local:9093`:
+    /// where the bot's own checks send their alerts, and what `!problems` lists. Unset: neither.
     pub alertmanager_url: Option<String>,
     /// Areas switched off: their commands, alerts and watches don't run.
     pub disabled: Vec<Feature>,
@@ -123,7 +121,6 @@ impl Config {
                 .context("OPS_ROOM must be a room ID")?,
             tofu_poll: Duration::from_secs(60 * positive("TOFU_POLL_MINUTES", 30)?),
             tekton_forget_after: Duration::from_secs(3600 * positive("TEKTON_GC_HOURS", 24)?),
-            alert_repost_after: Duration::from_secs(3600 * positive("ALERT_REPOST_HOURS", 24)?),
             pod_stuck_reasons: list(
                 "POD_STUCK_REASONS",
                 "CrashLoopBackOff,ImagePullBackOff,CreateContainerConfigError",

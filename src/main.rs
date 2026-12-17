@@ -4,6 +4,7 @@ mod answer;
 mod cluster;
 mod commands;
 mod config;
+mod firing;
 mod handlers;
 mod health;
 mod kubsage;
@@ -11,7 +12,6 @@ mod markdown;
 mod problems;
 mod receiver;
 mod session;
-mod store;
 
 use anyhow::Context;
 use kube::runtime::watcher;
@@ -21,6 +21,7 @@ use tokio::signal::unix::{self, SignalKind};
 use tracing::{info, warn};
 
 use crate::alertmanager::Alertmanager;
+use crate::alerts::Alerter;
 use crate::cluster::Cluster;
 use crate::config::{Config, Feature};
 use crate::health::Health;
@@ -56,25 +57,18 @@ async fn main() -> anyhow::Result<()> {
         .map(Kubsage::new)
         .transpose()
         .context("building the kubsage client")?;
-    let alerter = alerts::Alerter::load(
-        client.clone(),
-        cluster.ops_room.clone(),
-        config.alert_repost_after,
-    )
-    .await;
     client.add_event_handler_context(cluster.clone());
     client.add_event_handler_context(kubsage);
-    client.add_event_handler_context(alerter.store.clone());
     let alertmanager = config
         .alertmanager_url
         .as_deref()
         .map(Alertmanager::new)
         .transpose()
         .context("building the Alertmanager client")?;
-    client.add_event_handler_context(alertmanager);
+    client.add_event_handler_context(alertmanager.clone());
     if let Some(token) = config.alerts_token.clone() {
-        let watchdog = config.alert_watchdog_after;
-        receiver::serve(config.alerts_addr, token, watchdog, alerter.clone()).await?;
+        let (watchdog, room) = (config.alert_watchdog_after, cluster.ops_room.clone());
+        receiver::serve(config.alerts_addr, token, watchdog, client.clone(), room).await?;
     }
     client.add_event_handler(handlers::on_invite);
     client.add_event_handler(handlers::on_message);
@@ -85,6 +79,28 @@ async fn main() -> anyhow::Result<()> {
             config.tekton_forget_after,
         ));
     }
+    match alertmanager {
+        Some(alertmanager) => {
+            let alerter = Alerter::new(alertmanager);
+            tokio::spawn(alerter.clone().resend());
+            start_checks(&cluster, &config, &alerter);
+        }
+        None => warn!("ALERTMANAGER_URL isn't set: the bot's own checks are off"),
+    }
+    let user = client.user_id().context("no user ID after login")?;
+    info!(%user, "ready");
+
+    let mut sigterm = unix::signal(SignalKind::terminate())?;
+    tokio::select! {
+        res = sync(&client, &health, response.next_batch) => res?,
+        _ = sigterm.recv() => info!("SIGTERM, shutting down"),
+        _ = tokio::signal::ctrl_c() => info!("SIGINT, shutting down"),
+    }
+    Ok(())
+}
+
+/// The bot's own checks, each a watch (or a poll) sending what it finds to Alertmanager.
+fn start_checks(cluster: &Cluster, config: &Config, alerter: &Alerter) {
     if cluster.enabled(Feature::Kyverno) {
         for reports in [cluster.policy_reports(), cluster.cluster_policy_reports()] {
             let watch = alerter.clone().watch_problems(
@@ -121,18 +137,8 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     if cluster.enabled(Feature::Tofu) {
-        tokio::spawn(alerter.poll_tofu(cluster, config.tofu_poll));
+        tokio::spawn(alerter.clone().poll_tofu(cluster.clone(), config.tofu_poll));
     }
-    let user = client.user_id().context("no user ID after login")?;
-    info!(%user, "ready");
-
-    let mut sigterm = unix::signal(SignalKind::terminate())?;
-    tokio::select! {
-        res = sync(&client, &health, response.next_batch) => res?,
-        _ = sigterm.recv() => info!("SIGTERM, shutting down"),
-        _ = tokio::signal::ctrl_c() => info!("SIGINT, shutting down"),
-    }
-    Ok(())
 }
 
 /// Syncs forever. A failed sync is logged and retried instead of ending the

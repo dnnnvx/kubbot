@@ -1,4 +1,4 @@
-//! Alertmanager's API: the rule alerts firing right now, for `!problems`.
+//! Alertmanager's API: where the bot's own checks send their alerts, and what `!problems` lists.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Context;
 use serde::Deserialize;
 
-use crate::store::Labels;
+use crate::firing::{Labels, Postable};
 
 /// Always firing while the pipeline works: a heartbeat, never a problem.
 pub const WATCHDOG: &str = "Watchdog";
@@ -36,6 +36,23 @@ impl Alertmanager {
             http,
             url: url.trim_end_matches('/').to_owned(),
         })
+    }
+
+    /// Alertmanager answers 200 once it has them; it groups, notifies and repeats them from there.
+    pub async fn send(&self, alerts: &[Postable<'_>]) -> anyhow::Result<()> {
+        if alerts.is_empty() {
+            return Ok(());
+        }
+        let body = serde_json::to_vec(alerts).context("encoding alerts")?;
+        self.http
+            .post(format!("{}/api/v2/alerts", self.url))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .context("sending alerts to Alertmanager")?;
+        Ok(())
     }
 
     /// What Matrix was told about and nobody muted: silenced and inhibited alerts are left out,
