@@ -11,13 +11,16 @@ pub const COMMAND: Command = Command {
 };
 
 async fn run(ctx: Ctx) -> Reply {
-    let lines: Vec<String> = ctx
-        .alerts
-        .lock()
-        .await
-        .active()
-        .map(|alert| alert.summary().to_owned())
-        .collect();
+    let mut lines: Vec<String> = Vec::new();
+    // Unreachable is said, not hidden: an empty list must mean nothing is firing.
+    if let Some(alertmanager) = &ctx.alertmanager {
+        match alertmanager.firing().await {
+            Ok(alerts) => lines.extend(alerts.iter().map(|alert| alert.headline())),
+            Err(err) => lines.push(format!("⚠️ rule alerts unknown: {err:#}")),
+        }
+    }
+    let own = ctx.alerts.lock().await;
+    lines.extend(own.active().map(|alert| alert.summary().to_owned()));
     if lines.is_empty() {
         return Ok("**Problems:** none.".to_owned());
     }

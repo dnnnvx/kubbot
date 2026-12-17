@@ -22,6 +22,7 @@ use matrix_sdk::ruma::OwnedEventId;
 use matrix_sdk::ruma::events::room::message::Relation;
 use tracing::warn;
 
+use crate::alertmanager::Alertmanager;
 use crate::cluster::Cluster;
 use crate::config::Feature;
 use crate::kubsage::{Event, Kubsage};
@@ -88,8 +89,10 @@ pub struct Ctx {
     pub cluster: Cluster,
     /// `None` when `KUBSAGE_URL` isn't set.
     pub kubsage: Option<Kubsage>,
-    /// Every alert firing right now.
+    /// The bot's own checks firing right now.
     pub alerts: Shared,
+    /// The rule alerts firing right now. `None` when `ALERTMANAGER_URL` isn't set.
+    pub alertmanager: Option<Alertmanager>,
     /// The thread or message the command was sent in reply to, if any.
     pub anchor: Option<Anchor>,
 }
@@ -100,6 +103,7 @@ pub struct Env {
     pub cluster: Cluster,
     pub kubsage: Option<Kubsage>,
     pub alerts: Shared,
+    pub alertmanager: Option<Alertmanager>,
     pub anchor: Option<Anchor>,
 }
 
@@ -146,6 +150,7 @@ pub async fn dispatch(body: &str, env: Env) -> Option<Output> {
         cluster: env.cluster,
         kubsage: env.kubsage,
         alerts: env.alerts,
+        alertmanager: env.alertmanager,
         anchor: env.anchor,
     };
     match run(command, ctx).await {

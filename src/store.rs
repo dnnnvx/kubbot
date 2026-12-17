@@ -11,9 +11,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::kubsage;
 
-/// vmalert's always-firing rule: proof that rules are evaluated and reach the bot. Never posted.
-const WATCHDOG: &str = "Watchdog";
-
 /// Sorted, so the same labels always make the same [`Key`].
 pub type Labels = BTreeMap<String, String>;
 
@@ -129,21 +126,14 @@ impl Store {
         self.first_start
     }
 
+    /// A firing Watchdog came through Alertmanager.
+    pub fn saw_watchdog(&mut self, now: Timestamp) {
+        self.watchdog_seen = Some(now);
+    }
+
     /// An alert seen now, new or again. Posted when it was never posted or not within the window,
-    /// which also reminds of one that never clears. An `ends_at` already past resolves it:
-    /// that's how vmalert sends a resolution.
+    /// which also reminds of one that never clears. An `ends_at` already past resolves it.
     pub fn fire(&mut self, mut alert: Alert, now: Timestamp) -> Option<Action> {
-        if alert
-            .labels
-            .get("alertname")
-            .is_some_and(|name| name == WATCHDOG)
-        {
-            // Resolved means vmalert stopped evaluating it: only a firing one counts.
-            if alert.ends_at.is_none_or(|ends_at| ends_at > now) {
-                self.watchdog_seen = Some(now);
-            }
-            return None;
-        }
         let key = alert.key();
         if alert.ends_at.is_some_and(|ends_at| ends_at <= now) {
             return self.resolve(&key, now);
@@ -399,21 +389,15 @@ mod tests {
     }
 
     #[test]
-    fn watchdog_is_never_posted_and_its_silence_is() {
+    fn the_watchdogs_silence_is_posted_and_resolved() {
         let mut store = Store::load(None, HOUR);
-        let watchdog = |ends_at| Alert {
-            labels: Labels::from([("alertname".to_owned(), WATCHDOG.to_owned())]),
-            ..alert("Watchdog", Some(ends_at))
-        };
         let after = Duration::from_secs(5 * 60);
 
         // A restart starts the grace period: quiet until `after` passes without a Watchdog.
         assert_eq!(store.check_watchdog(at(0), after), None);
-        assert_eq!(store.fire(watchdog(at(3)), at(1)), None);
+        store.saw_watchdog(at(1));
         assert_eq!(store.active().count(), 0);
         assert_eq!(store.check_watchdog(at(5), after), None);
-        // A resolved Watchdog doesn't count as seen.
-        assert_eq!(store.fire(watchdog(at(2)), at(4)), None);
         let Some(Action::Post(silent)) = store.check_watchdog(at(6), after) else {
             panic!("silence not posted");
         };
@@ -427,7 +411,7 @@ mod tests {
         );
 
         store.sent(&silent.key(), event());
-        store.fire(watchdog(at(10)), at(8));
+        store.saw_watchdog(at(8));
         assert!(matches!(
             store.check_watchdog(at(8), after),
             Some(Action::Resolve(..))

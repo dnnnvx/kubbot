@@ -1,3 +1,4 @@
+mod alertmanager;
 mod alerts;
 mod answer;
 mod cluster;
@@ -19,6 +20,7 @@ use matrix_sdk::{Client, LoopCtrl};
 use tokio::signal::unix::{self, SignalKind};
 use tracing::{info, warn};
 
+use crate::alertmanager::Alertmanager;
 use crate::cluster::Cluster;
 use crate::config::{Config, Feature};
 use crate::health::Health;
@@ -63,6 +65,13 @@ async fn main() -> anyhow::Result<()> {
     client.add_event_handler_context(cluster.clone());
     client.add_event_handler_context(kubsage);
     client.add_event_handler_context(alerter.store.clone());
+    let alertmanager = config
+        .alertmanager_url
+        .as_deref()
+        .map(Alertmanager::new)
+        .transpose()
+        .context("building the Alertmanager client")?;
+    client.add_event_handler_context(alertmanager);
     if let Some(token) = config.alerts_token.clone() {
         let watchdog = config.alert_watchdog_after;
         receiver::serve(config.alerts_addr, token, watchdog, alerter.clone()).await?;

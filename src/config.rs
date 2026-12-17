@@ -44,12 +44,15 @@ pub struct Config {
     /// kubsage's base URL, e.g. `http://kubsage.kubsage.svc.cluster.local:8080`. Unset: `!ask`
     /// and `!debug` answer that kubsage isn't set up.
     pub kubsage_url: Option<String>,
-    /// Where vmalert posts alerts (`/api/v2/alerts`).
+    /// Where Alertmanager's webhook posts (`/webhook`, and `/watchdog` for the Watchdog).
     pub alerts_addr: SocketAddr,
     /// How long without vmalert's Watchdog before the bot alerts that the pipeline is silent.
     pub alert_watchdog_after: Duration,
-    /// The bearer token vmalert sends. Unset: no receiver, only the bot's own checks alert.
+    /// The bearer token Alertmanager sends. Unset: no receiver, only the bot's own checks alert.
     pub alerts_token: Option<String>,
+    /// Alertmanager's base URL, e.g. `http://alertmanager.observability.svc.cluster.local:9093`,
+    /// for `!problems`. Unset: it lists only the bot's own checks.
+    pub alertmanager_url: Option<String>,
     /// Areas switched off: their commands, alerts and watches don't run.
     pub disabled: Vec<Feature>,
 }
@@ -142,6 +145,7 @@ impl Config {
                     Ok(token)
                 })
                 .transpose()?,
+            alertmanager_url: var("ALERTMANAGER_URL")?,
             disabled,
         })
     }

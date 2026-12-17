@@ -152,15 +152,8 @@ impl Alerter {
         changed
     }
 
-    /// Fires what a source sent, or resolves it when its `ends_at` passed, and returns what to send.
-    pub async fn fire(&self, alerts: Vec<Alert>) -> Vec<Action> {
-        self.change(|store, now| {
-            alerts
-                .into_iter()
-                .filter_map(|alert| store.fire(alert, now))
-                .collect()
-        })
-        .await
+    pub async fn saw_watchdog(&self) {
+        self.store.lock().await.saw_watchdog(Timestamp::now());
     }
 
     pub async fn send_all(self, actions: Vec<Action>) {
@@ -200,7 +193,9 @@ impl Alerter {
                     self.change(|store, _| store.sent(&key, event)).await;
                 }
             }
-            Action::Refire(alert, event) => edit(client, room, event, alert.text()).await,
+            Action::Refire(alert, event) => {
+                edit(client, room, event, alert.text()).await;
+            }
             Action::Resolve(alert, event) => {
                 let text = format!("✅ **Resolved:** {}", alert.text());
                 edit(client, room, event, text).await;
@@ -292,14 +287,19 @@ impl Alerter {
 }
 
 /// Edits the message of `event` into `text`, which clients don't notify of.
-async fn edit(client: &Client, room_id: &RoomId, event: OwnedEventId, text: String) {
+pub async fn edit(
+    client: &Client,
+    room_id: &RoomId,
+    event: OwnedEventId,
+    text: String,
+) -> Option<OwnedEventId> {
     let content = RoomMessageEventContent::text_markdown(text)
         .make_replacement(ReplacementMetadata::new(event, None));
-    post(client, room_id, content).await;
+    post(client, room_id, content).await
 }
 
 /// Sends to the ops room. The event ID is what a later edit refers to.
-async fn post(
+pub async fn post(
     client: &Client,
     room_id: &RoomId,
     content: RoomMessageEventContent,
@@ -311,7 +311,7 @@ async fn post(
 }
 
 /// Like [`post`], with `problem` in the event for `!debug` (see `commands::debug`).
-async fn post_debuggable(
+pub async fn post_debuggable(
     client: &Client,
     room_id: &RoomId,
     content: &RoomMessageEventContent,

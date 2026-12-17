@@ -8,6 +8,7 @@ use matrix_sdk::ruma::events::room::message::{
 use matrix_sdk::{Client, Room, RoomState};
 use tracing::{error, info, warn};
 
+use crate::alertmanager::Alertmanager;
 use crate::answer;
 use crate::cluster::Cluster;
 use crate::commands::{self, Anchor, Env, Output};
@@ -31,6 +32,7 @@ pub async fn on_message(
     Ctx(cluster): Ctx<Cluster>,
     Ctx(kubsage): Ctx<Option<Kubsage>>,
     Ctx(alerts): Ctx<Shared>,
+    Ctx(alertmanager): Ctx<Option<Alertmanager>>,
 ) {
     if room.state() != RoomState::Joined || Some(event.sender.as_ref()) == client.user_id() {
         return;
@@ -48,6 +50,7 @@ pub async fn on_message(
             cluster,
             kubsage,
             alerts,
+            alertmanager,
             anchor: anchor.clone(),
         };
         let reply = match commands::dispatch(&body, env).await {
