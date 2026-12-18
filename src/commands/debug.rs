@@ -105,7 +105,7 @@ mod tests {
 
     #[test]
     fn reads_back_what_the_alert_carries() {
-        let content = RoomMessageEventContent::text_markdown("💥 **Pod:** …");
+        let content = RoomMessageEventContent::text_markdown("🟠 **Firing:** PodStuck: …");
         let sent = attach(&content, &problem()).expect("an alert always serializes");
         let read = read(
             &event("@kubbot:example.org", &sent),
@@ -127,7 +127,7 @@ mod tests {
 
     #[test]
     fn says_so_when_the_alert_has_no_problem() {
-        let plain = serde_json::to_value(RoomMessageEventContent::text_plain("✅ CI succeeded"))
+        let plain = serde_json::to_value(RoomMessageEventContent::text_plain("🟢 CI succeeded"))
             .expect("content always serializes");
         let read = read(
             &event("@kubbot:example.org", &plain),

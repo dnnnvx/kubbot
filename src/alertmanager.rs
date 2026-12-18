@@ -93,20 +93,24 @@ impl Alert {
             .map_or_else(|| self.name(), String::as_str)
     }
 
-    /// One line under the alert's name and severity, as kubbot's own alerts read.
-    pub fn headline(&self) -> String {
-        let (mark, name) = (mark(&self.labels), self.name());
+    /// Its name and summary, e.g. `ContainerRestarting: `n/p` restarted 5 times`.
+    pub fn line(&self) -> String {
+        let name = self.name();
         match self.annotations.get("summary") {
-            Some(summary) => format!("{mark} **{name}:** {summary}"),
-            None => format!("{mark} **{name}**"),
+            Some(summary) => format!("{name}: {summary}"),
+            None => name.to_owned(),
         }
     }
 }
 
-pub fn mark(labels: &Labels) -> &'static str {
-    match labels.get("severity").map(String::as_str) {
+/// The only emoji in an alert: its state, before the word. Firing is coloured by severity.
+pub fn firing(labels: &Labels) -> String {
+    let mark = match labels.get("severity").map(String::as_str) {
         Some("critical") => "🔴",
         Some("warning") => "🟠",
-        _ => "🔔",
-    }
+        _ => "🔵",
+    };
+    format!("{mark} **Firing:**")
 }
+
+pub const RESOLVED: &str = "🟢 **Resolved:**";

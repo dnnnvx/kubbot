@@ -232,9 +232,11 @@ impl Watchdog {
 async fn check_watchdog(receiver: Receiver, after: Duration) {
     let after = SignedDuration::try_from(after).unwrap_or(SignedDuration::MAX);
     let text = format!(
-        "🔴 **Alerting pipeline silent:** no Watchdog from vmalert for {} minutes, so no rule alert can arrive",
+        "AlertingPipelineSilent: no Watchdog from vmalert for {} minutes, so no rule alert can arrive",
         after.as_mins()
     );
+    let critical = Labels::from([("severity".to_owned(), "critical".to_owned())]);
+    let firing = format!("{} {text}", alertmanager::firing(&critical));
     let (client, room) = (&receiver.client, &receiver.ops_room);
     let mut ticks = tokio::time::interval(CHECK_EVERY);
     loop {
@@ -243,11 +245,11 @@ async fn check_watchdog(receiver: Receiver, after: Duration) {
         match watchdog.check(Timestamp::now(), after) {
             None => {}
             Some(Heartbeat::Silent) => {
-                let content = RoomMessageEventContent::text_markdown(text.clone());
+                let content = RoomMessageEventContent::text_markdown(firing.clone());
                 watchdog.silent = alerts::post(client, room, content).await;
             }
             Some(Heartbeat::Back(event)) => {
-                let resolved = format!("✅ **Resolved:** {text}");
+                let resolved = format!("{} {text}", alertmanager::RESOLVED);
                 alerts::edit(client, room, event, resolved).await;
             }
         }
@@ -285,17 +287,17 @@ impl Notification {
         matches!(self.reason, Reason::First | Reason::Repeat)
     }
 
-    /// A single alert reads as kubbot's own; a group lists its firing alerts, then the resolved.
+    /// A single alert is one line under its state; a group lists its firing alerts, then the
+    /// resolved under a state of their own.
     fn text(&self) -> String {
-        let resolved = if self.status == Status::Resolved {
-            "✅ **Resolved:** "
-        } else {
-            ""
+        let state = match self.status {
+            Status::Firing => alertmanager::firing(&self.common_labels),
+            Status::Resolved => alertmanager::RESOLVED.to_owned(),
         };
         if let [only] = self.alerts.as_slice()
             && self.truncated_alerts == 0
         {
-            let mut text = format!("{resolved}{}", only.alert.headline());
+            let mut text = format!("{state} {}", only.alert.line());
             if let Some(description) = only.alert.annotations.get("description") {
                 text.push_str("\n\n");
                 text.push_str(description);
@@ -306,18 +308,31 @@ impl Notification {
             .common_labels
             .get("alertname")
             .map_or("Alerts", String::as_str);
-        let mark = alertmanager::mark(&self.common_labels);
-        let total = self.alerts.len() + self.truncated_alerts;
-        let mut text = format!("{resolved}{mark} **{name}** ({total})");
         let (firing, ended): (Vec<_>, Vec<_>) = self
             .alerts
             .iter()
             .partition(|notified| notified.status == Status::Firing);
-        for notified in firing {
+        // Alertmanager truncates what it lists, not what it counts: the cut ones are unknown either way.
+        let total = match self.status {
+            Status::Firing => firing.len() + self.truncated_alerts,
+            Status::Resolved => self.alerts.len() + self.truncated_alerts,
+        };
+        let mut text = format!("{state} {name} ({total})");
+        for notified in &firing {
             text.push_str(&format!("\n- {}", notified.alert.summary()));
         }
-        for notified in ended {
-            text.push_str(&format!("\n- ✅ {}", notified.alert.summary()));
+        let list_ended = |text: &mut String| {
+            for notified in &ended {
+                text.push_str(&format!("\n- {}", notified.alert.summary()));
+            }
+        };
+        match self.status {
+            Status::Resolved => list_ended(&mut text),
+            Status::Firing if !ended.is_empty() => {
+                text.push_str(&format!("\n\n{}", alertmanager::RESOLVED));
+                list_ended(&mut text);
+            }
+            Status::Firing => {}
         }
         if self.truncated_alerts > 0 {
             text.push_str(&format!("\n- …and {} more", self.truncated_alerts));
@@ -450,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn a_single_alert_reads_as_the_bots_own_and_can_be_debugged() {
+    fn a_single_alert_reads_under_its_state_and_can_be_debugged() {
         let firing = notification(
             "firing",
             "first notification",
@@ -458,7 +473,7 @@ mod tests {
         );
         assert_eq!(
             firing.text(),
-            "🟠 **ContainerRestarting:** `reports-1` restarting\n\n3 restarts in 10m"
+            "🟠 **Firing:** ContainerRestarting: `reports-1` restarting\n\n3 restarts in 10m"
         );
         assert_eq!(
             firing.details(),
@@ -477,7 +492,7 @@ mod tests {
         assert!(
             resolved
                 .text()
-                .starts_with("✅ **Resolved:** 🟠 **ContainerRestarting:**")
+                .starts_with("🟢 **Resolved:** ContainerRestarting: `reports-1`")
         );
     }
 
@@ -487,9 +502,20 @@ mod tests {
         let group = notification("firing", "some alerts resolved", &alerts);
         assert_eq!(
             group.text(),
-            "🟠 **ContainerRestarting** (2)\n- `reports-2` restarting\n- ✅ `reports-1` restarting"
+            "🟠 **Firing:** ContainerRestarting (1)\n- `reports-2` restarting\
+             \n\n🟢 **Resolved:**\n- `reports-1` restarting"
         );
         assert_eq!(group.details(), None);
+
+        let alerts = [
+            alert("resolved", "reports-1"),
+            alert("resolved", "reports-2"),
+        ];
+        let group = notification("resolved", "all alerts resolved", &alerts);
+        assert_eq!(
+            group.text(),
+            "🟢 **Resolved:** ContainerRestarting (2)\n- `reports-1` restarting\n- `reports-2` restarting"
+        );
     }
 
     #[test]

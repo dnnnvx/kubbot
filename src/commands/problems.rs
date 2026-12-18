@@ -1,5 +1,5 @@
 use super::{Command, Ctx, Reply, Run};
-use crate::problems;
+use crate::{alertmanager, problems};
 
 pub const COMMAND: Command = Command {
     name: "problems",
@@ -21,7 +21,7 @@ async fn run(ctx: Ctx) -> Reply {
         .firing()
         .await?
         .iter()
-        .map(|alert| alert.headline())
+        .map(|alert| format!("{} {}", alertmanager::firing(&alert.labels), alert.line()))
         .collect();
     if lines.is_empty() {
         return Ok("**Problems:** none.".to_owned());

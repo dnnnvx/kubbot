@@ -287,7 +287,8 @@ pub async fn post_debuggable(
     log_sent(sent, room_id, &alert)
 }
 
-/// The first line says what the alert is, e.g. `🔴 **CI failed:** [run](…)`.
+/// The first line says what the alert is, e.g. `🔴 **CI failed:** [run](…)`. Always a circle,
+/// coloured by state.
 fn first_line(content: &RoomMessageEventContent) -> String {
     content.body().lines().next().unwrap_or_default().to_owned()
 }
@@ -517,8 +518,8 @@ fn message(dashboard_url: &str, run: &DynamicObject, logs: Option<&str>) -> Stri
     let link = run_link(dashboard_url, run);
     let failed = match run_state(run) {
         RunState::Running => return format!("🟡 **CI running:** {link}"),
-        RunState::Succeeded => return format!("✅ **CI succeeded:** {link}"),
-        RunState::Cancelled(reason) => return format!("⏹️ **CI cancelled:** {link} (`{reason}`)"),
+        RunState::Succeeded => return format!("🟢 **CI succeeded:** {link}"),
+        RunState::Cancelled(reason) => return format!("🟣 **CI cancelled:** {link} (`{reason}`)"),
         RunState::Failed(failed) => failed,
     };
     let mut text = format!(
@@ -678,11 +679,11 @@ mod tests {
         );
         assert_eq!(
             text("True", "Succeeded", None),
-            format!("✅ **CI succeeded:** {}", link("b"))
+            format!("🟢 **CI succeeded:** {}", link("b"))
         );
         assert_eq!(
             text("False", "Cancelled", None),
-            format!("⏹️ **CI cancelled:** {} (`Cancelled`)", link("b"))
+            format!("🟣 **CI cancelled:** {} (`Cancelled`)", link("b"))
         );
         assert_eq!(
             text("False", "Failed", Some("compiling\nerror[E0308]\n")),
