@@ -26,8 +26,8 @@ use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 
 use crate::alertmanager::{self, Alert};
-use crate::firing::{DEBUG_ANNOTATION, Labels};
-use crate::{alerts, kubsage};
+use crate::alerts;
+use crate::firing::Labels;
 
 /// How often the Watchdog's silence is looked at.
 const CHECK_EVERY: Duration = Duration::from_secs(30);
@@ -97,6 +97,10 @@ struct Notification {
     truncated_alerts: usize,
     #[serde(default)]
     common_labels: Labels,
+    /// The labels Alertmanager groups by: the message records them, and `!debug` looks the
+    /// group's firing alerts up by them.
+    #[serde(default)]
+    group_labels: Labels,
     alerts: Vec<Notified>,
 }
 
@@ -158,10 +162,7 @@ async fn notify(State(receiver): State<Receiver>, headers: HeaderMap, body: Byte
             .map(|_| event),
         None => {
             let content = RoomMessageEventContent::text_markdown(text);
-            match notification.details() {
-                Some(details) => alerts::post_debuggable(client, room, &content, &details).await,
-                None => alerts::post(client, room, content).await,
-            }
+            alerts::post_group(client, room, &content, &notification.group_labels).await
         }
     };
     let Some(event) = sent else {
@@ -339,29 +340,6 @@ impl Notification {
         }
         text
     }
-
-    /// What kubsage needs to diagnose a group of one: the bot's own checks carry it whole, a rule
-    /// alert about one container has it in its labels.
-    fn details(&self) -> Option<kubsage::Problem> {
-        let [only] = self.alerts.as_slice() else {
-            return None;
-        };
-        if let Some(json) = only.alert.annotations.get(DEBUG_ANNOTATION) {
-            return serde_json::from_str(json)
-                .inspect_err(|err| warn!("unreadable {DEBUG_ANNOTATION}: {err}"))
-                .ok();
-        }
-        let label = |name| only.alert.labels.get(name).cloned();
-        // Rules keep `reason` out of their labels when it changes for the same problem
-        // (ErrImagePull and ImagePullBackOff alternate): it would make a new alert each time.
-        let reason = label("reason").or_else(|| only.alert.annotations.get("reason").cloned());
-        Some(kubsage::Problem::Container {
-            namespace: label("namespace")?,
-            pod: label("pod")?,
-            container: label("container")?,
-            reason: reason?,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -372,6 +350,8 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::firing::DEBUG_ANNOTATION;
+    use crate::kubsage;
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
@@ -478,8 +458,9 @@ mod tests {
             firing.text(),
             "🟠 **Firing:** ContainerRestarting: `reports-1` restarting\n\n3 restarts in 10m"
         );
+        assert_eq!(firing.group_labels["namespace"], "kyverno");
         assert_eq!(
-            firing.details(),
+            firing.alerts[0].alert.problem(),
             Some(kubsage::Problem::Container {
                 namespace: "kyverno".to_owned(),
                 pod: "reports-1".to_owned(),
@@ -508,7 +489,6 @@ mod tests {
             "🟠 **Firing:** ContainerRestarting (1)\n- `reports-2` restarting\
              \n\n🟢 **Resolved:**\n- `reports-1` restarting"
         );
-        assert_eq!(group.details(), None);
 
         let alerts = [
             alert("resolved", "reports-1"),
@@ -554,7 +534,7 @@ mod tests {
         stuck["annotations"]["reason"] = reason;
         let notification = notification("firing", "first notification", &[stuck]);
         assert!(matches!(
-            notification.details(),
+            notification.alerts[0].alert.problem(),
             Some(kubsage::Problem::Container { reason, .. }) if reason == "OOMKilled"
         ));
     }
@@ -569,7 +549,7 @@ mod tests {
         };
         own["annotations"][DEBUG_ANNOTATION] = serde_json::to_string(&details).unwrap().into();
         let notification = notification("firing", "first notification", &[own]);
-        assert_eq!(notification.details(), Some(details));
+        assert_eq!(notification.alerts[0].alert.problem(), Some(details));
     }
 
     /// A post that never reached Matrix fails the request, so Alertmanager retries it instead of

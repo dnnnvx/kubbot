@@ -27,8 +27,7 @@ use crate::alertmanager::Alertmanager;
 use crate::cluster::{Cluster, RunState, run_link, run_name, run_state};
 use crate::commands::debug;
 use crate::commands::tofu::Plan;
-use crate::firing::{Alert, Firing, Key};
-use crate::kubsage;
+use crate::firing::{Alert, Firing, Key, Labels};
 use crate::markdown::{code_block, tail};
 use crate::problems::{self, Problem};
 
@@ -264,16 +263,16 @@ pub async fn post(
     log_sent(sent, room_id, &alert)
 }
 
-/// Like [`post`], with `problem` in the event for `!debug` (see `commands::debug`).
-pub async fn post_debuggable(
+/// Like [`post`], with the alert group's labels in the event for `!debug` (see `commands::debug`).
+pub async fn post_group(
     client: &Client,
     room_id: &RoomId,
     content: &RoomMessageEventContent,
-    problem: &kubsage::Problem,
+    group: &Labels,
 ) -> Option<OwnedEventId> {
     let alert = first_line(content);
     let room = ops_room(client, room_id, &alert)?;
-    let json = match debug::attach(content, problem) {
+    let json = match debug::attach(content, group) {
         Ok(json) => json,
         Err(err) => {
             error!(room = %room_id, alert, "encoding alert failed: {err:#}");
@@ -539,6 +538,7 @@ mod tests {
     use super::*;
     use crate::cluster::test_run;
     use crate::firing::{DEBUG_ANNOTATION, at};
+    use crate::kubsage;
 
     fn event_id() -> OwnedEventId {
         "$start:example.org".parse().unwrap()
