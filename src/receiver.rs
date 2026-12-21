@@ -352,11 +352,14 @@ impl Notification {
                 .ok();
         }
         let label = |name| only.alert.labels.get(name).cloned();
+        // Rules keep `reason` out of their labels when it changes for the same problem
+        // (ErrImagePull and ImagePullBackOff alternate): it would make a new alert each time.
+        let reason = label("reason").or_else(|| only.alert.annotations.get("reason").cloned());
         Some(kubsage::Problem::Container {
             namespace: label("namespace")?,
             pod: label("pod")?,
             container: label("container")?,
-            reason: label("reason")?,
+            reason: reason?,
         })
     }
 }
@@ -538,6 +541,22 @@ mod tests {
         watchdog.saw(at(8));
         assert_eq!(watchdog.check(at(8), after), Some(Heartbeat::Back(event)));
         assert_eq!(watchdog.check(at(9), after), None);
+    }
+
+    #[test]
+    fn a_rules_reason_can_be_an_annotation() {
+        let mut stuck = alert("firing", "reports-1");
+        let reason = stuck["labels"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reason")
+            .unwrap();
+        stuck["annotations"]["reason"] = reason;
+        let notification = notification("firing", "first notification", &[stuck]);
+        assert!(matches!(
+            notification.details(),
+            Some(kubsage::Problem::Container { reason, .. }) if reason == "OOMKilled"
+        ));
     }
 
     #[test]
