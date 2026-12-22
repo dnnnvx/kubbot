@@ -10,10 +10,6 @@ use serde::Serialize;
 
 pub type Labels = BTreeMap<String, String>;
 
-/// Where an alert carries what kubsage needs to diagnose it, as JSON. An annotation, not a label:
-/// labels are the alert's identity, and the details can change for the same problem.
-pub const DEBUG_ANNOTATION: &str = "kubbot_debug";
-
 /// An alert's identity: its label set, as Alertmanager sees it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key(String);

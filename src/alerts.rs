@@ -1,7 +1,7 @@
 //! Posts CI runs to the ops room, and sends the bot's own checks to Alertmanager: pending tofu
 //! plans, Kyverno policy failures and invalid Cilium network policies.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::future;
 use std::pin::pin;
@@ -179,25 +179,6 @@ impl Alerter {
         }
     }
 
-    /// Watches forever, firing each problem `find` sees on an object and resolving it once the
-    /// object no longer has it. `config` narrows the watch server-side, e.g. to unfinished pods.
-    pub async fn watch_problems<K>(
-        self,
-        api: Api<K>,
-        config: watcher::Config,
-        find: impl Fn(&K) -> Vec<Problem>,
-    ) where
-        K: Resource + Clone + DeserializeOwned + Debug + Send + 'static,
-    {
-        let mut watched = Watched::default();
-        let mut events = pin!(events(api, config));
-        while let Some(event) = events.next().await {
-            let found = watched.change(&event, &find, Timestamp::now());
-            self.resolve(&found.resolved).await;
-            self.fire(found.fired).await;
-        }
-    }
-
     /// Checks forever, the first time right away. A pending plan fires once its text is stored,
     /// and resolves once it's applied.
     pub async fn poll_tofu(self, cluster: Cluster, every: Duration) {
@@ -209,7 +190,6 @@ impl Alerter {
                     &[("namespace", Some(namespace)), ("terraform", Some(name))],
                 ),
                 summary: format!("tofu `{namespace}/{name}` has a plan to apply"),
-                details: None,
             }
             .alert(now)
         };
@@ -392,97 +372,6 @@ impl Running {
     }
 }
 
-/// What one watch fired, by object, to resolve the alerts that went away. Memory only: a restart
-/// lists again, and what's still broken fires again, which Alertmanager knows it already posted.
-#[derive(Default)]
-struct Watched {
-    /// The keys of each object's alerts at its last event, by UID. Healthy objects get no entry,
-    /// so their frequent updates cost nothing.
-    alerts: HashMap<String, BTreeSet<Key>>,
-    /// The UIDs the listing in progress has seen.
-    listing: Option<HashSet<String>>,
-}
-
-/// What one watch event found.
-#[derive(Default)]
-struct Found {
-    /// Everything the changed object has wrong, new or not: [`Firing`] tells the new apart.
-    fired: Vec<Alert>,
-    resolved: Vec<Key>,
-}
-
-impl Watched {
-    fn change<K: Resource>(
-        &mut self,
-        event: &watcher::Event<K>,
-        find: impl Fn(&K) -> Vec<Problem>,
-        now: Timestamp,
-    ) -> Found {
-        let mut found = Found::default();
-        match event {
-            watcher::Event::Init => self.listing = Some(HashSet::new()),
-            // A re-list, after a restart or a watch error, is checked too, catching what broke meanwhile.
-            watcher::Event::InitApply(object) => {
-                if let (Some(listing), Some(uid)) = (&mut self.listing, &object.meta().uid) {
-                    listing.insert(uid.clone());
-                }
-                self.apply(object, find, now, &mut found);
-            }
-            watcher::Event::Apply(object) => self.apply(object, find, now, &mut found),
-            watcher::Event::Delete(object) => {
-                if let Some(uid) = &object.meta().uid {
-                    self.clear(uid, &mut found);
-                }
-            }
-            watcher::Event::InitDone => {
-                // Deleted while the watch was down: a re-list sends no `Delete` for them.
-                if let Some(listed) = self.listing.take() {
-                    let gone: Vec<String> = self
-                        .alerts
-                        .keys()
-                        .filter(|uid| !listed.contains(*uid))
-                        .cloned()
-                        .collect();
-                    for uid in gone {
-                        self.clear(&uid, &mut found);
-                    }
-                }
-            }
-        }
-        found
-    }
-
-    /// Fires the object's problems, and resolves those it had at its last event and lost.
-    fn apply<K: Resource>(
-        &mut self,
-        object: &K,
-        find: impl Fn(&K) -> Vec<Problem>,
-        now: Timestamp,
-        found: &mut Found,
-    ) {
-        let Some(uid) = object.meta().uid.clone() else {
-            return;
-        };
-        let alerts: Vec<Alert> = find(object)
-            .into_iter()
-            .map(|problem| problem.alert(now))
-            .collect();
-        let keys: BTreeSet<Key> = alerts.iter().map(Alert::key).collect();
-        let had = self.alerts.remove(&uid).unwrap_or_default();
-        found.resolved.extend(had.difference(&keys).cloned());
-        if !keys.is_empty() {
-            self.alerts.insert(uid, keys);
-        }
-        found.fired.extend(alerts);
-    }
-
-    fn clear(&mut self, uid: &str, found: &mut Found) {
-        found
-            .resolved
-            .extend(self.alerts.remove(uid).unwrap_or_default());
-    }
-}
-
 /// A value kept in the bot's store across restarts. Missing or unreadable, e.g. from an older version, is `None`.
 async fn load<T: DeserializeOwned>(client: &Client, key: &str) -> Option<T> {
     let loaded = async {
@@ -537,8 +426,6 @@ fn message(dashboard_url: &str, run: &DynamicObject, logs: Option<&str>) -> Stri
 mod tests {
     use super::*;
     use crate::cluster::test_run;
-    use crate::firing::{DEBUG_ANNOTATION, at};
-    use crate::kubsage;
 
     fn event_id() -> OwnedEventId {
         "$start:example.org".parse().unwrap()
@@ -611,61 +498,6 @@ mod tests {
         assert_eq!(running.0.len(), 1);
         running.forget_older_than(Duration::ZERO);
         assert!(running.0.is_empty());
-    }
-
-    fn fail(policy: &str) -> serde_json::Value {
-        serde_json::json!({ "policy": policy, "rule": policy, "result": "fail", "message": "no" })
-    }
-
-    fn report(uid: &str, policies: &[&str]) -> DynamicObject {
-        let results: Vec<_> = policies.iter().map(|policy| fail(policy)).collect();
-        crate::commands::kyverno::test_report(uid, &serde_json::json!(results))
-    }
-
-    fn step(watched: &mut Watched, event: &watcher::Event<DynamicObject>) -> (usize, usize) {
-        let found = watched.change(event, problems::policy_failures, at(0));
-        (found.fired.len(), found.resolved.len())
-    }
-
-    #[test]
-    fn fires_what_an_object_has_and_resolves_what_went_away() {
-        let mut watched = Watched::default();
-        let apply = |uid, policies| watcher::Event::Apply(report(uid, policies));
-
-        assert_eq!(
-            step(&mut watched, &apply("a", &["signed", "labels"])),
-            (2, 0)
-        );
-        assert_eq!(step(&mut watched, &apply("b", &["limits"])), (1, 0));
-        // A background scan rewriting the same results fires them again: Firing knows they aren't new.
-        assert_eq!(
-            step(&mut watched, &apply("a", &["signed", "labels"])),
-            (2, 0)
-        );
-        // Fixed: resolved. Object deleted: resolved.
-        assert_eq!(step(&mut watched, &apply("a", &["signed"])), (1, 1));
-        let deleted = watcher::Event::Delete(report("b", &["limits"]));
-        assert_eq!(step(&mut watched, &deleted), (0, 1));
-
-        // Deleted while the watch was down: the re-list doesn't list it, so it's resolved at the end.
-        assert_eq!(step(&mut watched, &watcher::Event::Init), (0, 0));
-        let relisted = watcher::Event::InitApply(report("z", &[]));
-        assert_eq!(step(&mut watched, &relisted), (0, 0));
-        assert_eq!(step(&mut watched, &watcher::Event::InitDone), (0, 1));
-        assert!(watched.alerts.is_empty());
-    }
-
-    #[test]
-    fn a_problem_is_a_warning_kubsage_can_diagnose() {
-        let mut watched = Watched::default();
-        let event = watcher::Event::Apply(report("a", &["signed"]));
-        let found = watched.change(&event, problems::policy_failures, at(0));
-        let alert = &found.fired[0];
-        assert_eq!(alert.labels["alertname"], "KyvernoPolicyFailure");
-        assert_eq!(alert.labels["severity"], "warning");
-        let details: kubsage::Problem =
-            serde_json::from_str(&alert.annotations[DEBUG_ANNOTATION]).unwrap();
-        assert!(matches!(details, kubsage::Problem::PolicyReport { .. }));
     }
 
     #[test]

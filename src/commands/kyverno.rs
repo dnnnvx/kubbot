@@ -56,16 +56,6 @@ impl Failure<'_> {
         )
     }
 
-    /// `None` for a ClusterPolicyReport.
-    pub fn namespace(&self) -> Option<&str> {
-        self.report.metadata.namespace.as_deref()
-    }
-
-    /// Kind and name of the resource the report is about, e.g. `ReplicaSet piraeus/linstor-54997`.
-    pub fn resource(&self) -> String {
-        format!("{} {}", self.scope("kind"), self.scoped_name())
-    }
-
     /// `namespace/name`, or just `name` for a cluster-scoped resource.
     fn scoped_name(&self) -> String {
         match self.scope("namespace") {

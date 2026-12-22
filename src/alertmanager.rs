@@ -6,9 +6,8 @@ use std::time::Duration;
 use anyhow::Context;
 use jiff::Timestamp;
 use serde::Deserialize;
-use tracing::warn;
 
-use crate::firing::{DEBUG_ANNOTATION, Labels, Postable};
+use crate::firing::{Labels, Postable};
 use crate::kubsage::Problem;
 
 /// Always firing while the pipeline works: a heartbeat, never a problem.
@@ -126,24 +125,42 @@ impl Alert {
             .map_or_else(|| self.name(), String::as_str)
     }
 
-    /// What kubsage needs to diagnose it: the bot's own checks carry it whole in an annotation,
-    /// a rule alert names its container in labels. Rules keep `reason` as an annotation when it
-    /// changes for the same problem (ErrImagePull and ImagePullBackOff alternate): as a label it
-    /// would make a new alert each time.
+    /// What kubsage needs to diagnose it, from the rule's labels and annotations (see
+    /// `rules/policies.yaml` and `rules/workloads.yaml` in infra). Rules keep `reason` and
+    /// `message` as annotations: they change for the same problem (ErrImagePull and
+    /// ImagePullBackOff alternate), and as labels they would make a new alert each time.
     pub fn problem(&self) -> Option<Problem> {
-        if let Some(json) = self.annotations.get(DEBUG_ANNOTATION) {
-            return serde_json::from_str(json)
-                .inspect_err(|err| warn!("unreadable {DEBUG_ANNOTATION}: {err}"))
-                .ok();
-        }
         let label = |name| self.labels.get(name).cloned();
-        let reason = label("reason").or_else(|| self.annotations.get("reason").cloned());
-        Some(Problem::Container {
-            namespace: label("namespace")?,
-            pod: label("pod")?,
-            container: label("container")?,
-            reason: reason?,
-        })
+        let annotation = |name| self.annotations.get(name).cloned();
+        match self.name() {
+            // kubsage reads the events of the report's namespace, so cluster reports can't be diagnosed.
+            "KyvernoPolicyFailure" => {
+                let namespace = label("namespace")?;
+                let resource = format!(
+                    "{} {namespace}/{}",
+                    label("resource_kind")?,
+                    label("resource")?
+                );
+                Some(Problem::PolicyReport {
+                    namespace,
+                    policy: label("policy")?,
+                    rule: label("rule")?,
+                    resource,
+                    message: annotation("message")?,
+                })
+            }
+            "CiliumPolicyInvalid" => Some(Problem::CiliumPolicy {
+                namespace: label("namespace"),
+                name: label("name")?,
+                message: annotation("message")?,
+            }),
+            _ => Some(Problem::Container {
+                namespace: label("namespace")?,
+                pod: label("pod")?,
+                container: label("container")?,
+                reason: label("reason").or_else(|| annotation("reason"))?,
+            }),
+        }
     }
 
     /// Its name and summary, e.g. `ContainerRestarting: `n/p` restarted 5 times`.
@@ -193,5 +210,56 @@ mod tests {
             .map(|alert| alert.labels["pod"].clone())
             .collect();
         assert_eq!(pods, ["old", "new"]);
+    }
+
+    fn rule_alert(labels: serde_json::Value, message: &str) -> Alert {
+        let mut alert: Alert = serde_json::from_value(serde_json::json!({
+            "labels": {},
+            "annotations": { "message": message },
+            "startsAt": "2026-12-22T12:00:00Z",
+        }))
+        .unwrap();
+        alert.labels = serde_json::from_value(labels).unwrap();
+        alert
+    }
+
+    #[test]
+    fn policy_rule_alerts_are_diagnosable() {
+        let kyverno = rule_alert(
+            serde_json::json!({ "alertname": "KyvernoPolicyFailure", "namespace": "app", "resource_kind": "Pod",
+                "resource": "web-1", "policy": "signed", "rule": "check", "result": "fail" }),
+            "no signatures",
+        );
+        assert_eq!(
+            kyverno.problem(),
+            Some(Problem::PolicyReport {
+                namespace: "app".to_owned(),
+                policy: "signed".to_owned(),
+                rule: "check".to_owned(),
+                resource: "Pod app/web-1".to_owned(),
+                message: "no signatures".to_owned(),
+            })
+        );
+        // A ClusterPolicyReport's: kubsage reads a namespace's events, so it can't.
+        let cluster = rule_alert(
+            serde_json::json!({ "alertname": "KyvernoPolicyFailure", "resource_kind": "Namespace",
+                "resource": "app", "policy": "labels", "rule": "team", "result": "fail" }),
+            "missing",
+        );
+        assert_eq!(cluster.problem(), None);
+
+        let cilium = rule_alert(
+            serde_json::json!({ "alertname": "CiliumPolicyInvalid",
+                "customresource_kind": "CiliumClusterwideNetworkPolicy", "name": "default-deny" }),
+            "no rules",
+        );
+        assert_eq!(
+            cilium.problem(),
+            Some(Problem::CiliumPolicy {
+                namespace: None,
+                name: "default-deny".to_owned(),
+                message: "no rules".to_owned(),
+            })
+        );
     }
 }

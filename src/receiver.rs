@@ -350,7 +350,6 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::firing::DEBUG_ANNOTATION;
     use crate::kubsage;
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
@@ -537,19 +536,6 @@ mod tests {
             notification.alerts[0].alert.problem(),
             Some(kubsage::Problem::Container { reason, .. }) if reason == "OOMKilled"
         ));
-    }
-
-    #[test]
-    fn the_bots_own_alerts_carry_their_details() {
-        let mut own = alert("firing", "reports-1");
-        let details = kubsage::Problem::CiliumPolicy {
-            namespace: None,
-            name: "default-deny".to_owned(),
-            message: "no rules".to_owned(),
-        };
-        own["annotations"][DEBUG_ANNOTATION] = serde_json::to_string(&details).unwrap().into();
-        let notification = notification("firing", "first notification", &[own]);
-        assert_eq!(notification.alerts[0].alert.problem(), Some(details));
     }
 
     /// A post that never reached Matrix fails the request, so Alertmanager retries it instead of

@@ -14,7 +14,6 @@ mod receiver;
 mod session;
 
 use anyhow::Context;
-use kube::runtime::watcher;
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::{Client, LoopCtrl};
 use tokio::signal::unix::{self, SignalKind};
@@ -101,30 +100,6 @@ async fn main() -> anyhow::Result<()> {
 
 /// The bot's own checks, each a watch (or a poll) sending what it finds to Alertmanager.
 fn start_checks(cluster: &Cluster, config: &Config, alerter: &Alerter) {
-    if cluster.enabled(Feature::Kyverno) {
-        for reports in [cluster.policy_reports(), cluster.cluster_policy_reports()] {
-            let watch = alerter.clone().watch_problems(
-                reports,
-                watcher::Config::default(),
-                problems::policy_failures,
-            );
-            tokio::spawn(watch);
-        }
-    }
-    if cluster.enabled(Feature::Cilium) {
-        let policies = [
-            cluster.network_policies(),
-            cluster.clusterwide_network_policies(),
-        ];
-        for api in policies {
-            let watch = alerter.clone().watch_problems(
-                api,
-                watcher::Config::default(),
-                problems::invalid_policies,
-            );
-            tokio::spawn(watch);
-        }
-    }
     if cluster.enabled(Feature::Tofu) {
         tokio::spawn(alerter.clone().poll_tofu(cluster.clone(), config.tofu_poll));
     }
