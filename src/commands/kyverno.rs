@@ -33,23 +33,51 @@ fn render(lines: &[String]) -> String {
     )
 }
 
-/// A `fail` result of a PolicyReport, on the resource the report is about.
-pub struct Failure<'a> {
-    pub policy: &'a str,
-    pub rule: &'a str,
-    pub message: &'a str,
+/// A `fail` or `error` result of a PolicyReport, on the resource the report is about.
+struct Failure<'a> {
+    outcome: Outcome,
+    policy: &'a str,
+    rule: &'a str,
+    message: &'a str,
     report: &'a DynamicObject,
 }
 
+/// The results that need a look, as the `KyvernoPolicyFailure` rule counts them. `error` means
+/// Kyverno couldn't evaluate the policy on that resource, so it isn't enforced there either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Fail,
+    Error,
+}
+
+impl Outcome {
+    /// `None` for `pass`, `warn` and `skip`.
+    fn parse(result: &str) -> Option<Self> {
+        match result {
+            "fail" => Some(Self::Fail),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Fail => "fails",
+            Self::Error => "errors",
+        }
+    }
+}
+
 impl Failure<'_> {
-    pub fn line(&self) -> String {
+    fn line(&self) -> String {
         let policy = if self.rule == self.policy {
             self.policy.to_owned()
         } else {
             format!("{}/{}", self.policy, self.rule)
         };
         format!(
-            "`{policy}` on {} `{}`: {}",
+            "`{policy}` {} on {} `{}`: {}",
+            self.outcome.verb(),
             self.scope("kind"),
             self.scoped_name(),
             self.message
@@ -71,13 +99,17 @@ impl Failure<'_> {
     }
 }
 
-pub fn failures(report: &DynamicObject) -> Vec<Failure<'_>> {
+fn failures(report: &DynamicObject) -> Vec<Failure<'_>> {
     let results = report.data["results"].as_array();
     results
         .into_iter()
         .flatten()
-        .filter(|result| result["result"] == "fail")
-        .map(|result| Failure {
+        .filter_map(|result| {
+            let outcome = Outcome::parse(result["result"].as_str()?)?;
+            Some((outcome, result))
+        })
+        .map(|(outcome, result)| Failure {
+            outcome,
             policy: result["policy"].as_str().unwrap_or_default(),
             rule: result["rule"].as_str().unwrap_or_default(),
             message: result["message"].as_str().unwrap_or_default(),
@@ -87,7 +119,7 @@ pub fn failures(report: &DynamicObject) -> Vec<Failure<'_>> {
 }
 
 #[cfg(test)]
-pub fn test_report(uid: &str, results: &serde_json::Value) -> DynamicObject {
+fn test_report(uid: &str, results: &serde_json::Value) -> DynamicObject {
     serde_json::from_value(serde_json::json!({
         "apiVersion": "wgpolicyk8s.io/v1alpha2",
         "kind": "PolicyReport",
@@ -105,20 +137,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lists_failures_only() {
+    fn lists_failures_and_errors_only() {
         let report = test_report(
             "a",
             &json!([
                 { "policy": "signed", "rule": "signed", "result": "fail", "message": "no signatures" },
-                { "policy": "labels", "rule": "team", "result": "fail", "message": "missing" },
+                { "policy": "labels", "rule": "team", "result": "error", "message": "variable not found" },
                 { "policy": "limits", "rule": "limits", "result": "pass", "message": "ok" },
+                { "policy": "tags", "rule": "tags", "result": "warn", "message": "latest" },
             ]),
         );
         assert_eq!(
             render(&lines(&report)),
             "**Kyverno:** 2 failing\n\n\
-             - `signed` on ReplicaSet `piraeus/linstor-54997`: no signatures\n\
-             - `labels/team` on ReplicaSet `piraeus/linstor-54997`: missing"
+             - `signed` fails on ReplicaSet `piraeus/linstor-54997`: no signatures\n\
+             - `labels/team` errors on ReplicaSet `piraeus/linstor-54997`: variable not found"
         );
         assert_eq!(
             render(&lines(&test_report("b", &json!([])))),
