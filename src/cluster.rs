@@ -11,8 +11,6 @@ use serde::de::DeserializeOwned;
 
 use crate::config::{Config, Feature};
 
-/// Pods that can still be stuck: one that ran to completion can't. Failed ones stay, e.g. an OOM-killed Job.
-pub const UNFINISHED_PODS: &str = "status.phase!=Succeeded";
 /// Objects per page when listing, so a big cluster comes in pieces instead of one huge response.
 const PAGE_SIZE: u32 = 500;
 
@@ -26,7 +24,6 @@ pub struct Cluster {
     pub tofu_namespace: String,
     pub tofu_terraform: String,
     pub kubectl_context: String,
-    pub pod_stuck_reasons: Vec<String>,
     disabled: Vec<Feature>,
 }
 
@@ -43,7 +40,6 @@ impl Cluster {
             tofu_namespace: config.tofu_namespace.clone(),
             tofu_terraform: config.tofu_terraform.clone(),
             kubectl_context: config.kubectl_context.clone(),
-            pod_stuck_reasons: config.pod_stuck_reasons.clone(),
             disabled: config.disabled.clone(),
         })
     }
@@ -115,11 +111,6 @@ impl Cluster {
         let mut found = find_in(&self.network_policies(), params.clone(), &find).await?;
         found.extend(find_in(&self.clusterwide_network_policies(), params, &find).await?);
         Ok(found)
-    }
-
-    /// Every pod of the cluster.
-    pub fn pods(&self) -> Api<Pod> {
-        Api::all(self.kube.clone())
     }
 
     fn reports(&self, kind: &str, plural: &str) -> Api<DynamicObject> {

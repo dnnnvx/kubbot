@@ -13,9 +13,9 @@ It joins rooms it's invited to and answers `!commands` (`!help` lists them) as r
 | `RECOVERY_PASSPHRASE` | no | keeps the cross-signing keys on the server, encrypted under it, so a new device can sign itself |
 | `DATA_DIR` | no (`/data`) | holds `store/` |
 | `HEALTH_ADDR` | no (`0.0.0.0:8080`) | where the health probes are served |
-| `DISABLED_FEATURES` | no | comma-separated features to switch off, from `tekton`, `tofu`, `kyverno`, `pods`, `cilium` (see [Cluster access](#cluster-access)) |
+| `DISABLED_FEATURES` | no | comma-separated features to switch off, from `tekton`, `tofu`, `kyverno`, `cilium` (see [Cluster access](#cluster-access)) |
 | `TEKTON_DASHBOARD_URL` | unless `tekton` is disabled | e.g. `https://tekton.local.casasulgorgo.net`, for links to CI runs |
-| `OPS_ROOM` | yes | room ID, the only room where `!ci`, `!tofu`, `!kyverno`, `!cilium`, `!problems`, `!ask` and `!debug` answer and where CI runs, tofu plans, policy failures, invalid network policies and stuck pods are posted; use an encrypted, invite-only room |
+| `OPS_ROOM` | yes | room ID, the only room where `!ci`, `!tofu`, `!kyverno`, `!cilium`, `!problems`, `!ask` and `!debug` answer and where CI runs, tofu plans, policy failures and invalid network policies are posted; use an encrypted, invite-only room |
 | `TEKTON_NAMESPACE` | no (`tekton-ci`) | where the PipelineRuns and their pods are |
 | `CI_LOG_LINES` | no (`30`) | how many log lines of a failed CI step are posted |
 | `TOFU_NAMESPACE` | no (`flux-system`) | where the tofu-controller `Terraform` object is |
@@ -23,7 +23,6 @@ It joins rooms it's invited to and answers `!commands` (`!help` lists them) as r
 | `KUBECTL_CONTEXT` | no (`homelab`) | kubeconfig context in the `kubectl` command shown to apply a plan |
 | `TOFU_POLL_MINUTES` | no (`30`) | how often the pending tofu plan is checked |
 | `TEKTON_GC_HOURS` | no (`24`) | a CI run still running after this long is forgotten, in case its end was missed |
-| `POD_STUCK_REASONS` | no (`CrashLoopBackOff,ImagePullBackOff,CreateContainerConfigError`) | comma-separated container waiting reasons that get a pod posted; an OOM kill always does |
 | `KUBSAGE_URL` | no | [kubsage](https://github.com/dnnnvx/kubsage)'s base URL, e.g. `http://kubsage.kubsage.svc.cluster.local:8080`, for `!ask` and `!debug`; unset, they say kubsage isn't set up |
 | `ALERTS_TOKEN` | no | bearer token Alertmanager's webhook sends (`http_config.authorization`), at least 32 characters; unset, there's no alerts receiver |
 | `ALERTS_ADDR` | no (`0.0.0.0:9093`) | where the alerts receiver listens |
@@ -50,7 +49,7 @@ The bot talks to Kubernetes with the in-cluster service account, or the local ku
 - Each run's start is posted to `OPS_ROOM`, and the message is edited into the result when it ends; since clients usually don't notify on edits, a failure also gets a reply with the last log lines of the failed step. Which runs have a start message is kept in `store/`, so a run that outlives the bot, like the bot's own release, still gets its message edited after a restart. Runs that start and end while the bot is down aren't posted.
 - `!tofu` shows the pending plan of the `TOFU_TERRAFORM` Terraform in `TOFU_NAMESPACE`, and the `kubectl` command to approve it. Applying is left to whoever runs that command. Every `TOFU_POLL_MINUTES` the plan is checked: a pending one fires a `TofuDrift` alert with the plan, once its readable text is stored, and applying it resolves the alert.
 - `!kyverno` lists the `fail` results in Kyverno's PolicyReports and ClusterPolicyReports, which cover audit-mode policies and background scans. Each failure also fires a `KyvernoPolicyFailure` alert while it's in a report.
-- Containers that are OOM-killed, or waiting for one of `POD_STUCK_REASONS`, fire a `PodStuck` alert, in any namespace, an OOM kill with the container's memory limit. Pods that ran to completion are filtered out by the API server, so finished CI and Job pods cost nothing.
+- Stuck, OOM-killed and Pending pods aren't checked here: vmalert rules on kube-state-metrics alert on them, and `!debug` diagnoses their alerts like the bot's own.
 - `!cilium` lists the CiliumNetworkPolicies and CiliumClusterwideNetworkPolicies whose `Valid` condition is `False`. Cilium skips such a policy entirely, so it enforces nothing, while kube-apiserver and Flux accept it (e.g. empty `ingress: []`/`egress: []`, which looks like default deny). Each one fires a `CiliumPolicyInvalid` alert.
 - These checks are the bot's own alerts, with `severity: warning`, and they go to Alertmanager like the rules' (`POST /api/v2/alerts`), so they're grouped, repeated and silenced the same way and come back through the webhook below. The bot keeps what its watches see in memory: a new alert is sent at once, and everything firing is resent every minute, each time ending 5 minutes ahead, so an alert the bot stops sending ends by itself instead of firing forever. That's also how a fixed one resolves, within 5 minutes: one that flaps back sooner (an image pull retrying, a crash loop's short runs) stays one alert, as Alertmanager merges overlapping ones. After a restart the watches list everything again, and Alertmanager doesn't post again what was still firing. A failed send is only logged: the next resend carries it.
 - With `ALERTS_TOKEN` set, rule alerts come from Alertmanager's webhook on `POST /webhook`. Alertmanager groups, deduplicates, repeats and silences them; the bot only posts. Each group is one message: its first notification and each reminder (`repeat_interval`) are a new message, every other change (an alert joins, some or all resolve) edits it, and the message starts with its state: 🔴 **Firing:** (critical), 🟠 (warning), 🔵 (any other severity), or 🟢 **Resolved:**, the only emoji in it. Which message belongs to which group is kept in memory only, so after a restart a group's next change is a new message. The bot answers only once Matrix took the message, so a failed post gets a 500 and Alertmanager retries it. Each message records its group's labels for `!debug`. The token is checked in constant time before the body is read; the port should also accept only Alertmanager in its network policy.
@@ -73,7 +72,6 @@ Each feature can be switched off with `DISABLED_FEATURES`: its commands are gone
 | `tekton` | `!ci`, CI run posts | in `TEKTON_NAMESPACE`: `get`, `list`, `watch` on `pipelineruns` (`tekton.dev`), `list` on `taskruns` (`tekton.dev`), `get` on `pods/log` |
 | `tofu` | `!tofu`, pending plan posts | in `TOFU_NAMESPACE`: `get` on `terraforms` (`infra.contrib.fluxcd.io`) and `configmaps` |
 | `kyverno` | `!kyverno`, policy failure posts | cluster-wide: `list`, `watch` on `policyreports` and `clusterpolicyreports` (`wgpolicyk8s.io`) |
-| `pods` | stuck pod posts | cluster-wide: `list`, `watch` on `pods` |
 | `cilium` | `!cilium`, invalid network policy posts | cluster-wide: `list`, `watch` on `ciliumnetworkpolicies` and `ciliumclusterwidenetworkpolicies` (`cilium.io`) |
 
 Failure logs are posted as they are: a step that prints a secret puts it in the room's history.
@@ -118,7 +116,7 @@ The nix dev shell enables it; otherwise run `git config core.hooksPath .githooks
 | `src/handlers.rs` | Matrix event handlers (invites, messages) |
 | `src/cluster.rs` | Kubernetes access shared by commands and alerts |
 | `src/alerts.rs` | posts CI runs to the ops room; runs the bot's own checks and sends what they find to Alertmanager |
-| `src/problems.rs` | what counts as a problem (failing policies, stuck pods), as the bot's own checks see it |
+| `src/problems.rs` | what counts as a problem (failing policies, invalid network policies), as the bot's own checks see it |
 | `src/firing.rs` | the bot's own alerts: identity, what's firing, and Alertmanager's format |
 | `src/kubsage.rs` | kubsage client: a request in, its NDJSON answer out as typed events |
 | `src/answer.rs` | kubsage's answer as one message (in a thread or a reply), edited per event |

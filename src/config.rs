@@ -37,8 +37,6 @@ pub struct Config {
     pub tofu_poll: Duration,
     /// A CI run tracked this long is forgotten, in case its end was never seen.
     pub tekton_forget_after: Duration,
-    /// Waiting reasons that make a container stuck. An OOM kill always counts.
-    pub pod_stuck_reasons: Vec<String>,
     /// kubsage's base URL, e.g. `http://kubsage.kubsage.svc.cluster.local:8080`. Unset: `!ask`
     /// and `!debug` answer that kubsage isn't set up.
     pub kubsage_url: Option<String>,
@@ -64,8 +62,6 @@ pub enum Feature {
     Tofu,
     /// `!kyverno`, policy failure posts and their part of `!problems`.
     Kyverno,
-    /// Stuck pod posts and their part of `!problems`.
-    Pods,
     /// `!cilium`, invalid network policy posts and their part of `!problems`.
     Cilium,
 }
@@ -76,10 +72,9 @@ impl Feature {
             "tekton" => Ok(Self::Tekton),
             "tofu" => Ok(Self::Tofu),
             "kyverno" => Ok(Self::Kyverno),
-            "pods" => Ok(Self::Pods),
             "cilium" => Ok(Self::Cilium),
             _ => anyhow::bail!(
-                "DISABLED_FEATURES: unknown `{name}`, use tekton, tofu, kyverno, pods, cilium"
+                "DISABLED_FEATURES: unknown `{name}`, use tekton, tofu, kyverno, cilium"
             ),
         }
     }
@@ -121,10 +116,6 @@ impl Config {
                 .context("OPS_ROOM must be a room ID")?,
             tofu_poll: Duration::from_secs(60 * positive("TOFU_POLL_MINUTES", 30)?),
             tekton_forget_after: Duration::from_secs(3600 * positive("TEKTON_GC_HOURS", 24)?),
-            pod_stuck_reasons: list(
-                "POD_STUCK_REASONS",
-                "CrashLoopBackOff,ImagePullBackOff,CreateContainerConfigError",
-            )?,
             kubsage_url: var("KUBSAGE_URL")?,
             alerts_addr: var("ALERTS_ADDR")?
                 .as_deref()

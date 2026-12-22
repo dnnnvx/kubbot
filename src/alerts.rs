@@ -1,5 +1,5 @@
 //! Posts CI runs to the ops room, and sends the bot's own checks to Alertmanager: pending tofu
-//! plans, Kyverno policy failures, invalid Cilium network policies and stuck pods.
+//! plans, Kyverno policy failures and invalid Cilium network policies.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Debug;

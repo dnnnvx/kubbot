@@ -125,17 +125,6 @@ fn start_checks(cluster: &Cluster, config: &Config, alerter: &Alerter) {
             tokio::spawn(watch);
         }
     }
-    if cluster.enabled(Feature::Pods) {
-        let reasons = cluster.pod_stuck_reasons.clone();
-        let unfinished = watcher::Config::default().fields(cluster::UNFINISHED_PODS);
-        tokio::spawn(
-            alerter
-                .clone()
-                .watch_problems(cluster.pods(), unfinished, move |pod| {
-                    problems::stuck_containers(pod, &reasons)
-                }),
-        );
-    }
     if cluster.enabled(Feature::Tofu) {
         tokio::spawn(alerter.clone().poll_tofu(cluster.clone(), config.tofu_poll));
     }
